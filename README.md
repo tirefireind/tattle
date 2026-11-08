@@ -71,6 +71,7 @@ Append-only JSONL, one event per line. Lines written by tattle:
 | `done`      | queued                          | done-criteria                                   |
 | `worktree`  | queued                          | where the item is worked                        |
 | `branch`    | claimed, checkpoint             | branch the work is on                           |
+| `base`      | claimed                         | full commit the worker starts from (its worktree's HEAD, recorded by the tool) |
 | `sha`       | checkpoint, integrated          | commit                                          |
 | `evidence`  | checkpoint, integrated          | one line: fail→pass test, scoped result         |
 | `receipt`   | checkpoint                      | path of the full receipt/log                    |
@@ -109,6 +110,7 @@ Each item's derived state (`ItemState`, the `item` definition in the state schem
 | `unmet`        | dependencies not yet integrated (empty unless `waiting`)                       |
 | `holder`       | worker holding it (claimed, or blocked without releasing)                      |
 | `branch`, `sha`| latest branch; latest checkpoint or integration sha                            |
+| `base`         | the commit the latest claim started from (absent for pre-tattle claims)        |
 | `pending`      | checkpoints since last queued/integrated                                       |
 | `checkpoints`  | every checkpoint, oldest first: `{seq, ts, by, sha, evidence, receipt, branch, closes}` |
 | `integrated`   | latest integration: `{seq, ts, by, sha, evidence, closes}`                     |

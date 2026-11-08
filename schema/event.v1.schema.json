@@ -63,6 +63,11 @@
       "type": "string",
       "description": "claimed, checkpoint: branch the work is on"
     },
+    "base": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+      "description": "claimed: the full commit the worker starts from (its worktree's HEAD); tattle's ledger_claim always writes it"
+    },
     "sha": {
       "type": "string",
       "pattern": "^[0-9a-f]{7,64}$",

@@ -8,6 +8,7 @@
 // This module takes its config path as an argument so tests can drive it with a
 // fake `pi`; index.ts is the real entry point.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { type Config, ledgerPath, loadConfig } from "./config.ts";
 import {
@@ -30,6 +31,22 @@ export interface Options {
 	configPath: string;
 	now?: () => Date;
 	env?: Record<string, string | undefined>;
+	/** The commit the session's worktree is at; `ledger_claim` records it as `base`. */
+	head?: () => string | undefined;
+}
+
+/** A full commit id, as `git rev-parse HEAD` prints it (SHA-1 or SHA-256). */
+const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** HEAD of the git checkout pi runs in (a worker's worktree), or undefined outside one. */
+export function gitHead(cwd = process.cwd()): string | undefined {
+	try {
+		const out = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+		const sha = out.trim().toLowerCase();
+		return FULL_SHA.test(sha) ? sha : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 export const TOOLS = [
@@ -110,6 +127,7 @@ function prune(o: Json): Json {
 export function tattle(pi: ExtensionAPI, opts: Options) {
 	const env = opts.env ?? process.env;
 	const now = opts.now ?? (() => new Date());
+	const head = opts.head ?? (() => gitHead());
 	const ledgers = new Map<string, Ledger>();
 	let ctx: ExtensionContext | undefined;
 
@@ -244,13 +262,15 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	pi.registerTool({
 		name: "ledger_claim",
 		label: "Ledger: claim",
-		description: "Worker: claim an item before starting it. Refused if someone else holds it unless steal=true.",
+		description:
+			"Worker: claim an item before starting it. Records the commit you start from (`base`, your worktree's HEAD) automatically. Refused if someone else holds it unless steal=true.",
 		promptSnippet: "Claim a ledger item before working on it",
 		parameters: obj(
 			{
 				ledger: ledgerParam,
 				item: itemParam,
 				branch: s("Branch you work on"),
+				base: s("Full sha you start from; only needed when the tool cannot read your worktree's HEAD"),
 				note: s("One-line note"),
 				steal: { type: "boolean", description: "Take it over from a holder known to be gone" },
 			},
@@ -267,8 +287,16 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 				if (st?.status === "integrated") throw new Error(`already integrated at ${st.sha ?? "?"}; the orchestrator must re-queue it`);
 				if (!st?.queued) notes.push("item was never queued");
 				if (st?.status === "waiting") notes.push(`unmet deps: ${st.unmet.join(",")}`);
+				let base: string | undefined;
+				if (params.base !== undefined) {
+					base = typeof params.base === "string" ? params.base.trim().toLowerCase() : "";
+					if (!FULL_SHA.test(base)) throw new Error(`base must be a full commit sha (git rev-parse HEAD), not ${JSON.stringify(params.base)}`);
+				} else {
+					base = head();
+					if (!base) throw new Error("cannot read this worktree's HEAD; pass base (the output of git rev-parse HEAD)");
+				}
 				return {
-					rec: { branch: line(params.branch, "branch", 200, false), note: line(params.note, "note", MAX_TEXT, false) },
+					rec: { branch: line(params.branch, "branch", 200, false), base, note: line(params.note, "note", MAX_TEXT, false) },
 					notes,
 				};
 			});

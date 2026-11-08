@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { CURSOR_ENTRY, TOOLS, tattle } from "../src/extension.ts";
-import { fakePi, setup } from "./helpers.ts";
+import { CURSOR_ENTRY, gitHead, TOOLS, tattle } from "../src/extension.ts";
+import { fakePi, scratch, setup } from "./helpers.ts";
 
 const run = promisify(execFile);
 const BROKER = Symbol.for("tattle/broker");
@@ -24,15 +24,23 @@ const lines = (p: string) =>
 		.split("\n")
 		.map((l) => JSON.parse(l));
 
+/** The worktree HEAD sessions report unless a test says otherwise. */
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+
 /** A session that has loaded tattle and seen session_start. */
 async function session(
 	configPath: string,
 	name?: string,
-	opts: { env?: Record<string, string>; entries?: any[]; id?: string } = {},
+	opts: { env?: Record<string, string>; entries?: any[]; id?: string; head?: () => string | undefined } = {},
 ) {
 	const f = fakePi(name, opts.entries, opts.id);
 	let t = 0;
-	const api = tattle(f.pi, { configPath, env: opts.env ?? {}, now: () => new Date(Date.UTC(2026, 10, 8, 8, 0, t++)) });
+	const api = tattle(f.pi, {
+		configPath,
+		env: opts.env ?? {},
+		now: () => new Date(Date.UTC(2026, 10, 8, 8, 0, t++)),
+		head: opts.head ?? (() => HEAD),
+	});
 	await f.fire("session_start", { reason: "startup" });
 	return { ...f, api };
 }
@@ -141,7 +149,7 @@ test("ledger_read: cursors, filters, items view", async () => {
 		await d.call("ledger_read", { since: 2 }),
 		[
 			"work cursor=4 claimed=1 waiting=1 bad_lines=1",
-			"#4 11-08 08:00 director claimed a",
+			"#4 11-08 08:00 director claimed a base=0123456789",
 		].join("\n"),
 	);
 	assert.equal(await d.call("ledger_read", { since: 4 }), "work cursor=4 claimed=1 waiting=1 bad_lines=1\n(no events)");
@@ -260,4 +268,40 @@ test("a broker in `pi -p` still exits", async () => {
 	const started = Date.now();
 	await run(process.execPath, ["--input-type=module", "-e", script], { timeout: 10_000 });
 	assert.ok(Date.now() - started < 10_000);
+});
+
+test("a claim records the commit the worker starts from", async () => {
+	const { configPath, ledger } = setup();
+	const d = await session(configPath, "director");
+	await d.call("ledger_queue", { item: "a", done: "d" });
+	await d.call("ledger_queue", { item: "b", done: "d" });
+	await d.call("ledger_queue", { item: "c", done: "d" });
+
+	const auto = await session(configPath, "w1");
+	await auto.call("ledger_claim", { item: "a" });
+	const given = await session(configPath, "w2", { head: () => undefined });
+	const other = "fedcba9876543210fedcba9876543210fedcba98";
+	await given.call("ledger_claim", { item: "b", base: other.toUpperCase() });
+	await assert.rejects(given.call("ledger_claim", { item: "c" }), /cannot read this worktree's HEAD; pass base/);
+	await assert.rejects(given.call("ledger_claim", { item: "c", base: "abc1234" }), /base must be a full commit sha/);
+
+	const claims = lines(ledger).filter((l) => l.event === "claimed");
+	assert.deepEqual(
+		claims.map((l) => [l.item, l.base]),
+		[
+			["a", HEAD],
+			["b", other],
+		],
+	);
+	assert.match(await d.call("ledger_read", { item: "a" }), new RegExp(`base=${HEAD}`), "the full item view shows it");
+	assert.match(await d.call("ledger_read", {}), /claimed a base=0123456789$/m, "events show it short");
+});
+
+test("gitHead reads a real checkout and is undefined outside one", () => {
+	const repo = scratch();
+	assert.equal(gitHead(repo), undefined);
+	execFileSync("git", ["init", "-q", repo]);
+	execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+	const sha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+	assert.equal(gitHead(repo), sha);
 });

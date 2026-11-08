@@ -214,3 +214,15 @@ test("rendering is one terse line", () => {
 	assert.equal(formatItem(items.get("b")!, true), "b waiting lane=src unmet=a deps=a done=x");
 	assert.equal(oneLine("a\n\tb   c", 4), "a b…");
 });
+
+test("an item's base is the commit its latest claim started from", () => {
+	const s = (events: ReturnType<typeof ev>[], id: string) => derive(events).get(id);
+	const b1 = "1".repeat(40);
+	const b2 = "2".repeat(40);
+	const one = [ev("queued", "a", { done: "d" }), ev("claimed", "a", { base: b1 })];
+	assert.equal(s(one, "a")?.base, b1);
+	const two = [...one, ev("released", "a"), ev("claimed", "a", { base: b2 })];
+	assert.equal(s(two, "a")?.base, b2);
+	assert.equal(s([...two, ev("claimed", "a")], "a")?.base, undefined, "a pre-tattle claim records none");
+	assert.equal(normalize(1, { event: "claimed", item: "a", base: b1 }).base, b1);
+});

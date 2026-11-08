@@ -71,7 +71,7 @@ pi-interactive-subagents), then `anon`.
 |---------------------|--------------|--------------|-----------------------------------------|-----------------------------------|
 | `ledger_queue`      | orchestrator | `queued`     | `item`, `done`                          | `lane`, `depends`, `worktree`, `note` |
 | `ledger_integrate`  | orchestrator | `integrated` | `item`, `sha`                           | `evidence`, `closes`              |
-| `ledger_claim`      | worker       | `claimed`    | `item`                                  | `branch`, `note`, `steal`         |
+| `ledger_claim`      | worker       | `claimed`    | `item`                                  | `branch`, `note`, `steal`, `base` |
 | `ledger_checkpoint` | worker       | `checkpoint` | `item`, `sha`, `evidence`, `receipt`    | `branch`, `closes`                |
 | `ledger_discover`   | worker       | `discovered` | `item` (found under), `note`            | `suggest` (id for the new item)   |
 | `ledger_block`      | worker       | `blocked`    | `item`, `blocker`                       | `next`, `awaits` (`owner`/`orchestrator`) |
@@ -84,6 +84,11 @@ points at evidence, it is not the evidence. Rules the write tools enforce:
 
 - `queued` is the only event that may create a ledger file; a worker's typo'd
   ledger name fails instead of forking the protocol.
+- `claimed` records `base`, the full commit the worker starts from: the HEAD
+  of the checkout pi runs in. A worker passes `base` only when the tool says it
+  cannot read HEAD; an explicit `base` must be a full sha. Together with the
+  brief and the checkpoint shas, it makes each claimed item a replayable
+  scenario (base → checkpoint, judged by the item's tests).
 - `claimed` is refused while someone else holds the item (pass `steal: true` only
   when that worker is known to be gone) and on an integrated item (re-queue first).
 - Claims on items that were never queued, claims on items with unmet

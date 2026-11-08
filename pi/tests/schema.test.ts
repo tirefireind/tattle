@@ -14,7 +14,7 @@ async function everyVerb() {
 	const env = setup();
 	const mk = async (name: string) => {
 		const f = fakePi(name);
-		tattle(f.pi, { configPath: env.configPath, env: {} });
+		tattle(f.pi, { configPath: env.configPath, env: {}, head: () => "0123456789abcdef0123456789abcdef01234567" });
 		await f.fire("session_start", {});
 		return f;
 	};
@@ -93,7 +93,7 @@ test("cli documents declare only what the state schema declares", async () => {
 test("an owner-awaiting blocker is flagged in the derived state and the terse views", async () => {
 	const env = setup();
 	const f = fakePi("worker");
-	tattle(f.pi, { configPath: env.configPath, env: {} });
+	tattle(f.pi, { configPath: env.configPath, env: {}, head: () => "0123456789abcdef0123456789abcdef01234567" });
 	await f.fire("session_start", {});
 	await f.call("ledger_queue", { item: "a", done: "d" });
 	assert.equal(

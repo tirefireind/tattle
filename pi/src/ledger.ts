@@ -41,6 +41,8 @@ export interface LedgerEvent {
 	done?: string;
 	worktree?: string;
 	branch?: string;
+	/** On `claimed`: the commit the worker starts from (full `git rev-parse HEAD`). */
+	base?: string;
 	sha?: string;
 	evidence?: string;
 	receipt?: string;
@@ -102,6 +104,8 @@ export interface ItemState {
 	/** The worker holding the item (claimed, or blocked without releasing). */
 	holder?: string;
 	branch?: string;
+	/** The commit the latest claim started from. */
+	base?: string;
 	/** Latest sha: of the last checkpoint, or of the integration. */
 	sha?: string;
 	/** Checkpoints since the item was last queued or integrated. */
@@ -126,6 +130,7 @@ const FIELDS: [keyof LedgerEvent, string][] = [
 	["lane", "lane"],
 	["depends", "deps"],
 	["branch", "branch"],
+	["base", "base"],
 	["sha", "sha"],
 	["evidence", "ev"],
 	["receipt", "rcpt"],
@@ -177,6 +182,7 @@ export function normalize(seq: number, raw: Record<string, unknown>): LedgerEven
 	set("done", str(raw.done ?? raw["done-criteria"]));
 	set("worktree", str(raw.worktree));
 	set("branch", str(raw.branch));
+	set("base", str(raw.base));
 	set("sha", str(raw.sha));
 	set("evidence", str(raw.evidence));
 	set("receipt", str(raw.receipt));
@@ -379,6 +385,7 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 				a.holder = ev.by;
 				a.block = undefined;
 				if (ev.branch) a.branch = ev.branch;
+				a.base = ev.base; // each claim starts from its own commit (none on pre-tattle lines)
 				break;
 			}
 			case "checkpoint": {
@@ -483,7 +490,7 @@ export function formatEvent(ev: LedgerEvent, max = 160): string {
 	for (const [k, label] of FIELDS) {
 		const v = ev[k];
 		if (v === undefined || (k === "awaits" && v === "orchestrator")) continue;
-		if (k === "sha") parts.push(`sha=${shortSha(v as string)}`);
+		if (k === "sha" || k === "base") parts.push(`${label}=${shortSha(v as string)}`);
 		else if (Array.isArray(v)) parts.push(`${label}=${v.length ? v.map((x) => val(x, max)).join(",") : "-"}`);
 		else parts.push(`${label}=${val(String(v), max)}`);
 	}
@@ -508,6 +515,7 @@ export function formatItem(it: ItemState, full = false): string {
 	if (full) {
 		if (it.closes.length) parts.push(`closes=${it.closes.join(",")}`);
 		if (it.branch) parts.push(`branch=${it.branch}`);
+		if (it.base) parts.push(`base=${it.base}`);
 		if (it.depends.length) parts.push(`deps=${it.depends.join(",")}`);
 		if (it.worktree) parts.push(`wt=${it.worktree}`);
 		if (it.done) parts.push(`done=${val(it.done, max)}`);
