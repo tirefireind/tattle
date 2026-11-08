@@ -31,6 +31,15 @@ export function stateViolations(doc: Record<string, unknown>): string[] {
 		if (it.integrated) fit(`item ${it.id} integrated`, it.integrated as Record<string, unknown>, stamped(defs.integration));
 		if (it.block) fit(`item ${it.id} block`, it.block as Record<string, unknown>, stamped(defs.block));
 	}
+	const acc = doc.acceptance as Record<string, unknown> | undefined;
+	if (acc) {
+		fit("acceptance", acc, defs.acceptance);
+		for (const r of acc.rows as Record<string, unknown>[]) {
+			fit(`row ${r.label}`, r, defs.row);
+			for (const k of ["reported", "landed"]) if (r[k]) fit(`row ${r.label} ${k}`, r[k] as Record<string, unknown>, defs.closure);
+		}
+		for (const st of acc.strays as Record<string, unknown>[]) fit(`stray #${st.seq}`, st, defs.stray);
+	}
 	return out;
 }
 

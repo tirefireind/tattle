@@ -49,6 +49,10 @@
       "type": "array",
       "items": { "$ref": "#/$defs/event" },
       "description": "Normalised events, oldest first"
+    },
+    "acceptance": {
+      "$ref": "#/$defs/acceptance",
+      "description": "The burn-down against the acceptance rows the ledger declares (<name>.rows.json); present on state and snapshot exactly when it declares some"
     }
   },
   "allOf": [
@@ -60,7 +64,11 @@
       "if": { "properties": { "kind": { "const": "events" } } },
       "then": {
         "required": ["events"],
-        "allOf": [{ "not": { "required": ["counts"] } }, { "not": { "required": ["items"] } }]
+        "allOf": [
+          { "not": { "required": ["counts"] } },
+          { "not": { "required": ["items"] } },
+          { "not": { "required": ["acceptance"] } }
+        ]
       }
     },
     {
@@ -97,6 +105,7 @@
         "depends": { "$ref": "#/$defs/labels" },
         "done": { "type": "string" },
         "worktree": { "type": "string" },
+        "rows": { "$ref": "#/$defs/labels", "minItems": 1, "description": "On queued: acceptance rows the item advances" },
         "branch": { "type": "string" },
         "base": { "type": "string", "description": "On claimed: the commit the worker starts from" },
         "sha": { "type": "string" },
@@ -160,6 +169,72 @@
         "suggest": { "type": "string" }
       }
     },
+    "closure": {
+      "type": "object",
+      "required": ["seq", "item"],
+      "additionalProperties": false,
+      "properties": {
+        "seq": { "$ref": "#/$defs/seq", "description": "The checkpoint or integration line" },
+        "item": { "type": "string", "description": "The item it was closed under" }
+      }
+    },
+    "row": {
+      "type": "object",
+      "description": "One declared acceptance row and how far the ledger has got with it (`RowState` in pi/src/rows.ts)",
+      "required": ["label", "status", "open", "state", "items"],
+      "additionalProperties": false,
+      "properties": {
+        "label": { "type": "string" },
+        "status": { "type": "string", "description": "As declared; OPEN means open at baseline" },
+        "family": { "type": "string" },
+        "open": { "type": "boolean", "description": "Open at baseline" },
+        "state": {
+          "enum": ["closed-before", "open", "reported", "landed"],
+          "description": "closed-before: not open at baseline; open: nothing closes it; reported: a checkpoint or integration closes it; landed: an item closing it is integrated now"
+        },
+        "reported": { "$ref": "#/$defs/closure", "description": "The earliest checkpoint or integration closing it" },
+        "landed": { "$ref": "#/$defs/closure", "description": "The earliest integration, of an item integrated now, closing it" },
+        "items": { "$ref": "#/$defs/labels", "description": "Items queued as advancing it" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "open": { "const": false } } },
+          "then": { "properties": { "state": { "const": "closed-before" } } },
+          "else": { "properties": { "state": { "enum": ["open", "reported", "landed"] } } }
+        },
+        { "if": { "properties": { "state": { "const": "landed" } } }, "then": { "required": ["reported", "landed"] } },
+        { "if": { "properties": { "state": { "const": "reported" } } }, "then": { "required": ["reported"], "not": { "required": ["landed"] } } },
+        { "if": { "properties": { "state": { "const": "open" } } }, "then": { "not": { "anyOf": [{ "required": ["reported"] }, { "required": ["landed"] }] } } }
+      ]
+    },
+    "stray": {
+      "type": "object",
+      "description": "A closes (checkpoint, integrated) or rows (queued) entry that names no declared row; it counts for nothing",
+      "required": ["seq", "item", "field", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "seq": { "$ref": "#/$defs/seq" },
+        "item": { "type": "string" },
+        "field": { "enum": ["closes", "rows"] },
+        "label": { "type": "string" }
+      }
+    },
+    "acceptance": {
+      "type": "object",
+      "description": "The burn-down (`Acceptance` in pi/src/rows.ts). Only declared rows count",
+      "required": ["path", "total", "baseline", "open", "unlanded", "unmapped", "rows", "strays"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "description": "The declaration read" },
+        "total": { "$ref": "#/$defs/count", "description": "Rows declared" },
+        "baseline": { "$ref": "#/$defs/count", "description": "Rows open at baseline" },
+        "open": { "$ref": "#/$defs/count", "description": "Baseline-open rows nothing closes yet: the headline" },
+        "unlanded": { "$ref": "#/$defs/count", "description": "Baseline-open rows not landed" },
+        "unmapped": { "$ref": "#/$defs/labels", "description": "Live items (queued, not integrated) advancing no declared row" },
+        "rows": { "type": "array", "items": { "$ref": "#/$defs/row" }, "description": "Every declared row, in declaration order" },
+        "strays": { "type": "array", "items": { "$ref": "#/$defs/stray" }, "description": "Entries naming no declared row, by line" }
+      }
+    },
     "item": {
       "type": "object",
       "description": "One item's derived state (`ItemState` in pi/src/ledger.ts)",
@@ -169,6 +244,7 @@
         "queued",
         "depends",
         "unmet",
+        "rows",
         "pending",
         "checkpoints",
         "closes",
@@ -187,6 +263,7 @@
         "unmet": { "$ref": "#/$defs/labels", "description": "Dependencies not yet integrated; empty unless waiting" },
         "done": { "type": "string", "description": "Done-criteria, from the latest `queued`" },
         "worktree": { "type": "string", "description": "From the latest `queued`" },
+        "rows": { "$ref": "#/$defs/labels", "description": "Acceptance rows it advances, from the latest `queued` naming any; as written, declared or not (see acceptance.strays)" },
         "holder": { "type": "string", "description": "The worker holding it: claimed, or blocked without releasing" },
         "branch": { "type": "string", "description": "Latest branch" },
         "base": { "type": "string", "description": "The commit the latest claim started from; absent if that claim did not record one (pre-tattle lines)" },
@@ -195,7 +272,7 @@
         "checkpoints": { "type": "array", "items": { "$ref": "#/$defs/checkpoint" }, "description": "Every checkpoint, oldest first, across re-queues" },
         "integrated": { "$ref": "#/$defs/integration", "description": "The latest integration" },
         "block": { "$ref": "#/$defs/block", "description": "Present exactly when status is blocked" },
-        "closes": { "$ref": "#/$defs/labels", "description": "Every label closed by its checkpoints and integrations, first-seen order" },
+        "closes": { "$ref": "#/$defs/labels", "description": "Every label closed by its checkpoints and integrations, first-seen order, as written: only those in acceptance.rows count" },
         "discovered": { "type": "array", "items": { "$ref": "#/$defs/discovery" } },
         "firstSeq": { "$ref": "#/$defs/seq" },
         "lastSeq": { "$ref": "#/$defs/seq" },

@@ -6,12 +6,14 @@
 //   tattlectl show ITEM [LEDGER]                  one item in full, and its events
 //   tattlectl log [LEDGER] [--since N] [--item I] [--by W] [--limit N] [-f]
 //   tattlectl check [LEDGER]                      lint the lines (exit 1 on problems)
+//   tattlectl rows [LEDGER] [--all]               the acceptance burn-down, one row per line
 //   tattlectl state|events|snapshot LEDGER [--since N]
 //                                                 JSON, as specified by ../schema/state.v1.schema.json
 //
 // items/log/show print exactly what an agent's `ledger_read` returns (the same
 // `readView`). A LEDGER is a bare name, resolved like the tools do (`dir` and
 // `default` from <agent dir>/tattle.json, or --dir), or a path to a .jsonl file.
+// Its acceptance rows are `<ledger>.rows.json` beside it, or --rows FILE.
 //
 // Node >= 24.2 runs this TypeScript directly: `node projects/tattle/ctl/tattlectl.ts`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -19,16 +21,19 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type Config, ledgerPath, loadConfig } from "../pi/src/config.ts";
-import { derive, formatCounts, Ledger, parseLine, readView, SCHEMA_VERSION, STATUSES } from "../pi/src/ledger.ts";
+import { derive, formatCounts, Ledger, normalize, parseLine, readView, SCHEMA_VERSION, STATUSES } from "../pi/src/ledger.ts";
+import { deriveAcceptance, formatAcceptance, loadRows, notARow, type Rows, rowsPathFor } from "../pi/src/rows.ts";
 import { lineViolations } from "../pi/src/schema.ts";
 
-export const USAGE = `usage: tattlectl [--config FILE] [--dir DIR] COMMAND
+export const USAGE = `usage: tattlectl [--config FILE] [--dir DIR] [--rows FILE] COMMAND
   ls                                    every ledger in the dir
   items [LEDGER] [--lane L] [--status S] [--limit N]
   show ITEM [LEDGER]                    one item in full, and its events
   log [LEDGER] [--since N] [--item I] [--by W] [--limit N] [-f]
   check [LEDGER]                        lint the lines; exit 1 on problems
-  state|events|snapshot LEDGER [--since N]   JSON (schema/state.v1)`;
+  rows [LEDGER] [--all]                 acceptance rows not landed (--all: every row)
+  state|events|snapshot LEDGER [--since N]   JSON (schema/state.v1)
+A ledger's acceptance rows are <ledger>.rows.json beside it; --rows FILE reads them from FILE instead.`;
 
 export interface Env {
 	vars?: Record<string, string | undefined>;
@@ -52,6 +57,8 @@ function parse(argv: string[]) {
 		options: {
 			config: { type: "string" },
 			dir: { type: "string" },
+			rows: { type: "string" },
+			all: { type: "boolean" },
 			lane: { type: "string" },
 			status: { type: "string" },
 			item: { type: "string" },
@@ -98,10 +105,22 @@ function existing(l: { name: string; path: string }): { name: string; path: stri
 	return l;
 }
 
+/** The ledger's declared acceptance rows: --rows FILE (which must exist), else the sidecar if there is one. */
+function rowsFor(ledgerPath: string, override: string | undefined): Rows | undefined {
+	if (override === undefined) return loadRows(rowsPathFor(ledgerPath));
+	const r = loadRows(override);
+	if (!r) throw new Error(`no rows at ${override}`);
+	return r;
+}
+
 const AHEAD_MS = 60_000;
 
-/** Lines a person should fix: not JSON, a v1 line that breaks event.v1, a stamp that is unreadable or ahead of the clock. */
-export function check(path: string, now: Date): { problems: string[]; summary: string } {
+/**
+ * Lines a person should fix: not JSON, a v1 line that breaks event.v1, a stamp
+ * that is unreadable or ahead of the clock, and (when the ledger declares rows)
+ * a `closes` or `rows` entry naming no declared row.
+ */
+export function check(path: string, now: Date, rows?: Rows): { problems: string[]; summary: string } {
 	let text: string;
 	try {
 		text = readFileSync(path, "utf8");
@@ -127,6 +146,17 @@ export function check(path: string, now: Date): { problems: string[]; summary: s
 		} else {
 			old++;
 		}
+		if (rows) {
+			const ev = normalize(seq, raw);
+			const lint = (field: "closes" | "rows", labels: string[] | undefined) => {
+				for (const l of labels ?? []) {
+					const why = notARow(rows, l, field);
+					if (why) problems.push(`#${seq} ${ev.event} ${ev.item ?? "?"} ${why}`);
+				}
+			};
+			if (ev.event === "checkpoint" || ev.event === "integrated") lint("closes", ev.closes);
+			if (ev.event === "queued") lint("rows", ev.rows);
+		}
 		const ts = typeof raw.ts === "string" ? Date.parse(raw.ts) : Number.NaN;
 		if (Number.isNaN(ts)) problems.push(`#${seq} unreadable ts ${JSON.stringify(raw.ts ?? null)}`);
 		else if (ts - now.getTime() > AHEAD_MS) {
@@ -134,7 +164,8 @@ export function check(path: string, now: Date): { problems: string[]; summary: s
 		}
 	});
 	const tail = text.length > complete.length ? " (+1 line still being written)" : "";
-	return { problems, summary: `${lines.length} lines: ${v1} v1, ${old} pre-tattle, ${problems.length} problem(s)${tail}` };
+	const against = rows ? `; rows from ${rows.path}` : "";
+	return { problems, summary: `${lines.length} lines: ${v1} v1, ${old} pre-tattle, ${problems.length} problem(s)${tail}${against}` };
 }
 
 /** One invocation, minus `log -f`'s polling (see `main`). */
@@ -162,7 +193,15 @@ export function run(argv: string[], env: Env = {}): Out {
 				const out = names.map((f) => {
 					const l = new Ledger(join(dir, f)).refresh();
 					const bad = l.bad ? ` bad_lines=${l.bad}` : "";
-					return `${f.replace(/\.jsonl$/, "")} cursor=${l.lines} ${formatCounts(derive(l.events).values())}${bad}`;
+					const states = derive(l.events);
+					let acc = "";
+					try {
+						const rows = loadRows(rowsPathFor(l.path));
+						if (rows) acc = ` ${formatAcceptance(deriveAcceptance(rows, states.values(), l.events))}`;
+					} catch (e) {
+						acc = ` rows_error=${JSON.stringify((e as Error).message)}`;
+					}
+					return `${f.replace(/\.jsonl$/, "")} cursor=${l.lines} ${formatCounts(states.values())}${acc}${bad}`;
 				});
 				return { code: 0, out: out.join("\n") };
 			}
@@ -177,19 +216,42 @@ export function run(argv: string[], env: Env = {}): Out {
 					by: a.values.by,
 					since: a.since,
 					limit: a.limit,
-				});
+				}, rowsFor(path, a.values.rows));
 				return { code: 0, out: view.text };
 			}
 			case "show": {
 				if (!rest[0]) throw new UsageError("show needs an ITEM");
 				const { name, path } = existing(resolve(rest[1], cfg));
-				const view = readView(name, new Ledger(path).refresh(), { view: "events", item: rest[0], limit: a.limit ?? 1000 });
+				const view = readView(
+					name,
+					new Ledger(path).refresh(),
+					{ view: "events", item: rest[0], limit: a.limit ?? 1000 },
+					rowsFor(path, a.values.rows),
+				);
 				return { code: 0, out: view.text };
 			}
 			case "check": {
 				const { path } = existing(resolve(rest[0], cfg));
-				const { problems, summary } = check(path, now());
+				const { problems, summary } = check(path, now(), rowsFor(path, a.values.rows));
 				return { code: problems.length ? 1 : 0, out: [...problems, summary].filter(Boolean).join("\n") };
+			}
+			case "rows": {
+				const { name, path } = existing(resolve(rest[0], cfg));
+				const rows = rowsFor(path, a.values.rows);
+				if (!rows) throw new Error(`${name} declares no acceptance rows (no ${rowsPathFor(path)}; or pass --rows FILE)`);
+				const l = new Ledger(path).refresh();
+				const states = derive(l.events);
+				const acc = deriveAcceptance(rows, states.values(), l.events);
+				const out = [`${name} cursor=${l.lines} ${formatAcceptance(acc)} total=${acc.total}`];
+				for (const r of acc.rows) {
+					if (!a.values.all && (!r.open || r.state === "landed")) continue;
+					const at = r.landed ?? r.reported;
+					const items = r.items.map((i) => `${i}:${states.get(i)?.status ?? "?"}`);
+					out.push([r.label, r.state, at ? `#${at.seq}@${at.item}` : "", items.length ? `items=${items.join(",")}` : ""].filter(Boolean).join(" "));
+				}
+				for (const st of acc.strays) out.push(`! #${st.seq} ${st.item} ${st.field} ${JSON.stringify(st.label)} is not a row`);
+				if (acc.unmapped.length) out.push(`! unmapped: ${acc.unmapped.join(",")}`);
+				return { code: 0, out: out.join("\n") };
 			}
 			case "state":
 			case "events":
@@ -198,7 +260,7 @@ export function run(argv: string[], env: Env = {}): Out {
 				if (a.since !== undefined && cmd !== "events") throw new UsageError("--since is for events only");
 				// A missing ledger is an empty one here, as for every tattle reader.
 				const { path } = resolve(rest[0], cfg);
-				return { code: 0, out: JSON.stringify(document(cmd, path, a.since ?? 0)) };
+				return { code: 0, out: JSON.stringify(document(cmd, path, a.since ?? 0, rowsFor(path, a.values.rows))) };
 			}
 			default:
 				throw new UsageError(`unknown command ${JSON.stringify(cmd)}`);
@@ -210,14 +272,15 @@ export function run(argv: string[], env: Env = {}): Out {
 }
 
 /** The read-side documents: the boundary arson (and any other reader) builds on. */
-export function document(kind: "state" | "events" | "snapshot", path: string, since = 0): Record<string, unknown> {
+export function document(kind: "state" | "events" | "snapshot", path: string, since = 0, rows?: Rows): Record<string, unknown> {
 	const ledger = new Ledger(path).refresh();
 	const head = { schema: SCHEMA_VERSION, kind, ledger: path, cursor: ledger.lines, bad_lines: ledger.bad };
 	if (kind === "events") return { ...head, events: ledger.since(since) };
 	const items = [...derive(ledger.events).values()];
 	const counts = Object.fromEntries(STATUSES.map((st) => [st, items.filter((it) => it.status === st).length]));
-	if (kind === "state") return { ...head, counts, items };
-	return { ...head, counts, items, events: ledger.events };
+	const acceptance = rows ? { acceptance: deriveAcceptance(rows, items, ledger.events) } : {};
+	if (kind === "state") return { ...head, counts, items, ...acceptance };
+	return { ...head, counts, items, events: ledger.events, ...acceptance };
 }
 
 /** `log -f`: print the tail, then whatever lands, until interrupted. */

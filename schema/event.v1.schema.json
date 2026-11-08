@@ -59,6 +59,13 @@
       "type": "string",
       "description": "queued: where the item is worked"
     },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "queued: acceptance row labels the item advances; declared rows only (pre-tattle alias: label)"
+    },
     "branch": {
       "type": "string",
       "description": "claimed, checkpoint: branch the work is on"
@@ -86,7 +93,7 @@
       "items": {
         "type": "string"
       },
-      "description": "checkpoint, integrated: acceptance labels closed (pre-tattle alias: rows_closed)"
+      "description": "checkpoint, integrated: acceptance row labels closed; once the ledger declares rows (<name>.rows.json), declared rows only (pre-tattle alias: rows_closed)"
     },
     "blocker": {
       "type": "string",

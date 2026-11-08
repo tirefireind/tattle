@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "tattle acceptance rows, v1",
+  "description": "A ledger's acceptance rows: `<dir>/<name>.rows.json`, next to `<name>.jsonl`. With it present, `closes` and `rows` on that ledger may name only these labels, and readers count only those closures. The shape is contact-light's consumer-acceptance-ledger.json, so that file can be copied in as is; keys not named here are ignored.",
+  "type": "object",
+  "required": ["rows"],
+  "properties": {
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["label", "status"],
+        "properties": {
+          "label": {
+            "type": "string",
+            "pattern": "^[^\\s\",]{1,200}$",
+            "description": "The row, e.g. a Bazel test label `//pkg:test`; unique"
+          },
+          "status": {
+            "type": "string",
+            "description": "`OPEN` (any case) if the row is open at baseline; anything else means it was closed before the ledger started"
+          },
+          "family": {
+            "type": "string",
+            "description": "Grouping shown by readers"
+          }
+        }
+      }
+    }
+  }
+}

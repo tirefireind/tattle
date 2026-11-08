@@ -26,6 +26,7 @@ import {
 	SCHEMA_VERSION,
 	STATUSES,
 } from "./ledger.ts";
+import { LABEL, loadRows, notARow, type Rows, rowsPathFor } from "./rows.ts";
 
 export interface Options {
 	configPath: string;
@@ -110,6 +111,29 @@ function ids(v: unknown, field: string): string[] | undefined {
 	});
 }
 
+/**
+ * Acceptance labels (`closes`, `rows`). Once the ledger declares its rows, only
+ * those: a prerequisite item id is not a row, and counting it as one is how a
+ * burn-down lies.
+ */
+function labels(v: unknown, field: string, ledger: string, rows: () => Rows | undefined): string[] | undefined {
+	if (v === undefined) return undefined;
+	const list = (Array.isArray(v) ? v : [v]).map((x) => {
+		const l = typeof x === "string" ? x.trim() : "";
+		if (!LABEL.test(l)) throw new Error(`bad ${field} entry ${JSON.stringify(x)}`);
+		return l;
+	});
+	if (!list.length) return list;
+	const declared = rows();
+	if (!declared) {
+		if (field === "rows") throw new Error(`rows: ${ledger} declares no acceptance rows (no ${ledger}.rows.json)`);
+		return list;
+	}
+	const bad = list.map((l) => notARow(declared, l, field, ledger)).filter((m): m is string => !!m);
+	if (bad.length) throw new Error(bad.join("\n"));
+	return list;
+}
+
 function sha(v: unknown, required: boolean): string | undefined {
 	if (v === undefined || v === "") {
 		if (required) throw new Error("sha is required");
@@ -163,7 +187,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	function post(
 		event: (typeof EVENTS)[number],
 		params: Json,
-		fields: (state: ItemState | undefined, me: string) => { rec: Json; notes?: string[] },
+		fields: (state: ItemState | undefined, me: string, label: (v: unknown, field: string) => string[] | undefined) => { rec: Json; notes?: string[] },
 	) {
 		const cfg = config();
 		checkDir(cfg);
@@ -171,7 +195,8 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 		const me = who();
 		const id = item(params.item);
 		const before = derive(ledger.events).get(id);
-		const { rec, notes = [] } = fields(before, me);
+		const label = (v: unknown, field: string) => labels(v, field, name, () => loadRows(rowsPathFor(ledger.path)));
+		const { rec, notes = [] } = fields(before, me, label);
 		const ts = now().toISOString();
 		const full = prune({ v: SCHEMA_VERSION, ts, by: me, event, item: id, ...rec });
 		appendEvent(ledger.path, full, { create: event === "queued" });
@@ -194,14 +219,20 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	pi.registerTool({
 		name: "ledger_queue",
 		label: "Ledger: queue",
-		description: "Orchestrator: queue a work item (or update a queued one) on the ledger.",
-		promptSnippet: "Queue a ledger work item with lane, dependencies and done-criteria",
+		description:
+			"Orchestrator: queue a work item (or update a queued one) on the ledger. `rows`: the acceptance rows it advances (declared labels only).",
+		promptSnippet: "Queue a ledger work item with lane, dependencies, done-criteria and the acceptance rows it advances",
 		parameters: obj(
 			{
 				ledger: ledgerParam,
 				item: itemParam,
 				lane: s("Lane (workstream) the item belongs to"),
 				depends: { type: "array", items: { type: "string" }, description: "Item ids that must be integrated first" },
+				rows: {
+					type: "array",
+					items: { type: "string" },
+					description: "Acceptance row labels this item advances (declared in <ledger>.rows.json)",
+				},
 				done: s("Done-criteria, one line"),
 				worktree: s("Worktree the item is worked in"),
 				note: s("One-line note"),
@@ -210,7 +241,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_id, params: Json) {
-			return post("queued", params, (st) => {
+			return post("queued", params, (st, _me, label) => {
 				const lane = params.lane === undefined ? undefined : line(params.lane, "lane", 64);
 				if (lane !== undefined && !ITEM_ID.test(lane)) throw new Error(`bad lane ${JSON.stringify(params.lane)}`);
 				const notes: string[] = [];
@@ -219,6 +250,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 					rec: {
 						lane,
 						depends: ids(params.depends, "depends") ?? [],
+						rows: label(params.rows, "rows"),
 						done: line(params.done, "done", MAX_DONE),
 						worktree: line(params.worktree, "worktree", MAX_TEXT, false),
 						note: line(params.note, "note", MAX_TEXT, false),
@@ -240,17 +272,17 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 				item: itemParam,
 				sha: s("Integrated commit sha"),
 				evidence: s("One-line evidence"),
-				closes: { type: "array", items: { type: "string" }, description: "Labels this closes" },
+				closes: { type: "array", items: { type: "string" }, description: "Acceptance row labels this closes; nothing else" },
 			},
 			["item", "sha"],
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_id, params: Json) {
-			return post("integrated", params, (st) => ({
+			return post("integrated", params, (st, _me, label) => ({
 				rec: {
 					sha: sha(params.sha, true),
 					evidence: line(params.evidence, "evidence", MAX_TEXT, false),
-					closes: ids(params.closes, "closes"),
+					closes: label(params.closes, "closes"),
 				},
 				notes: st ? (st.holder ? [`was still held by ${st.holder}`] : []) : ["item was never queued"],
 			}));
@@ -306,7 +338,8 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	pi.registerTool({
 		name: "ledger_checkpoint",
 		label: "Ledger: checkpoint",
-		description: "Worker: record a committed checkpoint: sha, one line of evidence, and the receipt path.",
+		description:
+			"Worker: record a committed checkpoint: sha, one line of evidence, and the receipt path. `closes`: only acceptance row labels this commit makes pass (e.g. //pkg:test), never item ids; omit it for prerequisite work.",
 		promptSnippet: "Record a committed ledger checkpoint (sha, evidence, receipt)",
 		parameters: obj(
 			{
@@ -316,19 +349,19 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 				evidence: s("One line: the fail→pass test and scoped result"),
 				receipt: s("Path to the full receipt/log"),
 				branch: s("Branch the commit is on"),
-				closes: { type: "array", items: { type: "string" }, description: "Labels this closes" },
+				closes: { type: "array", items: { type: "string" }, description: "Acceptance row labels this closes; nothing else" },
 			},
 			["item", "sha", "evidence", "receipt"],
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_id, params: Json) {
-			return post("checkpoint", params, (st, me) => ({
+			return post("checkpoint", params, (st, me, label) => ({
 				rec: {
 					branch: line(params.branch, "branch", 200, false),
 					sha: sha(params.sha, true),
 					evidence: line(params.evidence, "evidence"),
 					receipt: line(typeof params.receipt === "string" ? params.receipt.replace(/^@/, "") : params.receipt, "receipt"),
-					closes: ids(params.closes, "closes"),
+					closes: label(params.closes, "closes"),
 				},
 				notes: st?.holder && st.holder !== me ? [`held by ${st.holder}, not you`] : [],
 			}));
@@ -414,7 +447,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 		name: "ledger_read",
 		label: "Ledger: read",
 		description:
-			"Read a ledger. view=events (default): events after cursor `since` (else the last `limit`). view=items: derived item states. Filter by item, lane, status. Output ends with the cursor to pass as `since` next time.",
+			"Read a ledger. view=events (default): events after cursor `since` (else the last `limit`). view=items: derived item states. Filter by item, lane, status. The header has the cursor to pass as `since` next time, and `rows_open=N/M` (acceptance rows still open of those open at baseline) when the ledger declares rows.",
 		promptSnippet: "Read ledger events since a cursor, or derived item states",
 		promptGuidelines: [
 			"Use the ledger_* tools, never bash, to read or append ledger files; ledger_read with `since` set to the last cursor returns only what is new.",
@@ -437,6 +470,13 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 			const cfg = config();
 			checkDir(cfg);
 			const { name, ledger } = open(cfg, params.ledger);
+			let rows: Rows | undefined;
+			let warn = "";
+			try {
+				rows = loadRows(rowsPathFor(ledger.path));
+			} catch (e) {
+				warn = `! ${(e as Error).message}\n`;
+			}
 			const read = readView(name, ledger, {
 				view: params.view === "items" ? "items" : "events",
 				item: params.item === undefined ? undefined : item(params.item),
@@ -445,8 +485,8 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 				by: params.by,
 				since: typeof params.since === "number" ? params.since : undefined,
 				limit: typeof params.limit === "number" ? params.limit : undefined,
-			});
-			return text(read.text, { ledger: name, cursor: read.cursor });
+			}, rows);
+			return text(warn + read.text, { ledger: name, cursor: read.cursor });
 		},
 	});
 

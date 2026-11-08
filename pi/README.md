@@ -69,7 +69,7 @@ pi-interactive-subagents), then `anon`.
 
 | Tool                | Who          | Writes       | Required fields                         | Optional                          |
 |---------------------|--------------|--------------|-----------------------------------------|-----------------------------------|
-| `ledger_queue`      | orchestrator | `queued`     | `item`, `done`                          | `lane`, `depends`, `worktree`, `note` |
+| `ledger_queue`      | orchestrator | `queued`     | `item`, `done`                          | `lane`, `depends`, `rows`, `worktree`, `note` |
 | `ledger_integrate`  | orchestrator | `integrated` | `item`, `sha`                           | `evidence`, `closes`              |
 | `ledger_claim`      | worker       | `claimed`    | `item`                                  | `branch`, `note`, `steal`, `base` |
 | `ledger_checkpoint` | worker       | `checkpoint` | `item`, `sha`, `evidence`, `receipt`    | `branch`, `closes`                |
@@ -91,6 +91,13 @@ points at evidence, it is not the evidence. Rules the write tools enforce:
   scenario (base → checkpoint, judged by the item's tests).
 - `claimed` is refused while someone else holds the item (pass `steal: true` only
   when that worker is known to be gone) and on an integrated item (re-queue first).
+- `closes` and `rows` name acceptance rows. When the ledger declares its rows
+  (`<name>.rows.json` beside it, see [Acceptance rows](../README.md#acceptance-rows)),
+  any entry that is not one is refused with an error naming it (and the right
+  label, when it is `consumer://pkg:test` for a row `//pkg:test`); nothing is
+  written. Prerequisite work checkpoints without `closes`. Without a
+  declaration, `closes` takes any single-token label and `rows` is refused.
+  `ledger_read`'s header then reads `… rows_open=58/59 unmapped=12`.
 - Claims on items that were never queued, claims on items with unmet
   dependencies, and checkpoints/releases by a non-holder are allowed, but the
   answer says so (`! …`).

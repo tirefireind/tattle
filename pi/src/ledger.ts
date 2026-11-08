@@ -4,6 +4,7 @@
 // Pure Node, no pi imports, so the protocol can be tested (and reused) without a
 // running agent.
 import { closeSync, constants, fstatSync, openSync, readSync, statSync, writeSync } from "node:fs";
+import { deriveAcceptance, formatAcceptance, type Rows } from "./rows.ts";
 
 /** Events this protocol writes. Anything else in a ledger is read and shown, never derived from. */
 export const ORCHESTRATOR_EVENTS = ["queued", "integrated"] as const;
@@ -40,6 +41,8 @@ export interface LedgerEvent {
 	depends?: string[];
 	done?: string;
 	worktree?: string;
+	/** On `queued`: the acceptance rows the item advances. */
+	rows?: string[];
 	branch?: string;
 	/** On `claimed`: the commit the worker starts from (full `git rev-parse HEAD`). */
 	base?: string;
@@ -101,6 +104,8 @@ export interface ItemState {
 	unmet: string[];
 	done?: string;
 	worktree?: string;
+	/** Acceptance rows the item advances, from the latest `queued` that names them. */
+	rows: string[];
 	/** The worker holding the item (claimed, or blocked without releasing). */
 	holder?: string;
 	branch?: string;
@@ -129,6 +134,7 @@ export interface ItemState {
 const FIELDS: [keyof LedgerEvent, string][] = [
 	["lane", "lane"],
 	["depends", "deps"],
+	["rows", "rows"],
 	["branch", "branch"],
 	["base", "base"],
 	["sha", "sha"],
@@ -162,8 +168,9 @@ function strs(v: unknown): string[] | undefined {
 
 /**
  * Normalise one parsed line. Accepts the ad-hoc shapes earlier ledgers used
- * (`id`, `depends-on`, `done-criteria`, `rows_closed`) so an existing ledger reads
- * the same as one this extension wrote.
+ * (`id`, `depends-on`, `done-criteria`, `rows_closed`, and `label` for the one row
+ * a queued item advances) so an existing ledger reads the same as one this
+ * extension wrote.
  */
 export function normalize(seq: number, raw: Record<string, unknown>): LedgerEvent {
 	const ev: LedgerEvent = {
@@ -181,6 +188,7 @@ export function normalize(seq: number, raw: Record<string, unknown>): LedgerEven
 	set("depends", strs(raw.depends ?? raw["depends-on"]));
 	set("done", str(raw.done ?? raw["done-criteria"]));
 	set("worktree", str(raw.worktree));
+	set("rows", strs(raw.rows ?? (raw.v === undefined && raw.event === "queued" ? raw.label : undefined)));
 	set("branch", str(raw.branch));
 	set("base", str(raw.base));
 	set("sha", str(raw.sha));
@@ -341,6 +349,7 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 				phase: "open",
 				queued: false,
 				depends: [],
+				rows: [],
 				pending: 0,
 				checkpoints: [],
 				closes: [],
@@ -369,6 +378,7 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 				if (ev.depends !== undefined) a.depends = ev.depends;
 				if (ev.done !== undefined) a.done = ev.done;
 				if (ev.worktree !== undefined) a.worktree = ev.worktree;
+				if (ev.rows !== undefined) a.rows = ev.rows;
 				if (a.phase === "integrated") {
 					a.phase = "open";
 					a.pending = 0;
@@ -504,6 +514,7 @@ export function formatItem(it: ItemState, full = false): string {
 	if (it.holder) parts.push(`@${it.holder}`);
 	if (it.lane) parts.push(`lane=${it.lane}`);
 	if (!it.queued) parts.push("unqueued");
+	if (it.rows.length) parts.push(full ? `rows=${it.rows.join(",")}` : `rows=${it.rows.length}`);
 	if (it.sha) parts.push(`sha=${shortSha(it.sha)}`);
 	if (it.pending && it.status !== "integrated") parts.push(`ckpts=${it.pending}`);
 	if (it.unmet.length) parts.push(`unmet=${it.unmet.join(",")}`);
@@ -546,11 +557,18 @@ export interface ReadParams {
 
 /**
  * The terse read view agents get from `ledger_read` and people get from
- * `tattlectl`: one header line (`<name> cursor=N <counts>`), then one line per
+ * `tattlectl`: one header line (`<name> cursor=N <counts>`, plus
+ * `rows_open=N/M …` when the ledger declares acceptance rows), then one line per
  * event or item. Returns the cursor to read from next.
  */
-export function readView(name: string, ledger: Ledger, params: ReadParams): { text: string; cursor: number } {
+export function readView(
+	name: string,
+	ledger: Ledger,
+	params: ReadParams,
+	rows?: Rows,
+): { text: string; cursor: number } {
 	const states = derive(ledger.events);
+	const acc = rows ? ` ${formatAcceptance(deriveAcceptance(rows, states.values(), ledger.events))}` : "";
 	const view = params.view === "items" ? "items" : "events";
 	const only = params.item;
 	const keep = (id: string | undefined) => {
@@ -562,7 +580,7 @@ export function readView(name: string, ledger: Ledger, params: ReadParams): { te
 		return true;
 	};
 	const head = (cursor: number) =>
-		`${name} cursor=${cursor} ${formatCounts(states.values())}${ledger.bad ? ` bad_lines=${ledger.bad}` : ""}`;
+		`${name} cursor=${cursor} ${formatCounts(states.values())}${acc}${ledger.bad ? ` bad_lines=${ledger.bad}` : ""}`;
 	const body: string[] = [];
 	const full = only !== undefined;
 	if (full) {
