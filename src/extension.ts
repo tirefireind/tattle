@@ -11,6 +11,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { statSync } from "node:fs";
 import { type Config, ledgerPath, loadConfig } from "./config.ts";
 import {
+	AWAITS,
 	appendEvent,
 	derive,
 	EVENTS,
@@ -21,6 +22,7 @@ import {
 	Ledger,
 	type LedgerEvent,
 	oneLine,
+	SCHEMA_VERSION,
 	STATUSES,
 } from "./ledger.ts";
 
@@ -153,7 +155,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 		const before = derive(ledger.events).get(id);
 		const { rec, notes = [] } = fields(before, me);
 		const ts = now().toISOString();
-		const full = prune({ ts, by: me, event, item: id, ...rec });
+		const full = prune({ v: SCHEMA_VERSION, ts, by: me, event, item: id, ...rec });
 		appendEvent(ledger.path, full, { create: event === "queued" });
 		ledger.refresh();
 		let seq = ledger.lines;
@@ -333,7 +335,8 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	pi.registerTool({
 		name: "ledger_block",
 		label: "Ledger: block",
-		description: "Worker: record that you are stopping without a checkpoint, and why.",
+		description:
+			"Worker: record that you are stopping without a checkpoint, and why. awaits=owner when only the human owner can unblock it.",
 		promptSnippet: "Record a ledger blocker",
 		parameters: obj(
 			{
@@ -341,14 +344,24 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 				item: itemParam,
 				blocker: s("One line: what blocks you"),
 				next: s("One line: first thing to do once unblocked"),
+				awaits: { type: "string", enum: [...AWAITS], description: "Who can unblock it (default orchestrator)" },
 			},
 			["item", "blocker"],
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_id, params: Json) {
-			return post("blocked", params, () => ({
-				rec: { blocker: line(params.blocker, "blocker"), next: line(params.next, "next", MAX_TEXT, false) },
-			}));
+			return post("blocked", params, () => {
+				if (params.awaits !== undefined && !(AWAITS as readonly unknown[]).includes(params.awaits)) {
+					throw new Error(`awaits must be one of ${AWAITS.join(", ")}`);
+				}
+				return {
+					rec: {
+						blocker: line(params.blocker, "blocker"),
+						next: line(params.next, "next", MAX_TEXT, false),
+						awaits: params.awaits ?? "orchestrator",
+					},
+				};
+			});
 		},
 	});
 

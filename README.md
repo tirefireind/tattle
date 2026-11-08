@@ -74,7 +74,7 @@ pi-interactive-subagents), then `anon`.
 | `ledger_claim`      | worker       | `claimed`    | `item`                                  | `branch`, `note`, `steal`         |
 | `ledger_checkpoint` | worker       | `checkpoint` | `item`, `sha`, `evidence`, `receipt`    | `branch`, `closes`                |
 | `ledger_discover`   | worker       | `discovered` | `item` (found under), `note`            | `suggest` (id for the new item)   |
-| `ledger_block`      | worker       | `blocked`    | `item`, `blocker`                       | `next`                            |
+| `ledger_block`      | worker       | `blocked`    | `item`, `blocker`                       | `next`, `awaits` (`owner`/`orchestrator`) |
 | `ledger_release`    | worker       | `released`   | `item`                                  | `note`                            |
 | `ledger_read`       | anyone       | —            | —                                       | `view`, `since`, `item`, `lane`, `status`, `by`, `limit` |
 
@@ -115,12 +115,37 @@ pr1089 cursor=133 blocked=1 review=1 claimed=3 ready=8 waiting=98 integrated=1
 #133 11-08 08:33 capsule-contact-continue released source-capsule-contact
 ```
 
+## Schema v1
+
+This is the contract other readers (e.g. a burn-down view) build on.
+
+- **Lines** are specified by [`schema/event.v1.schema.json`](schema/event.v1.schema.json).
+  Every line tattle writes carries `"v": 1` and validates against it (tested).
+- **Derived state** (`ItemState` in [`src/ledger.ts`](src/ledger.ts)) is
+  specified below.
+- **Stability:** within v1, changes are additive only: new optional keys, new
+  event names, new derived fields. Renaming or removing a key, or changing what
+  one means, bumps `v` and the schema file. Readers must ignore unknown keys and
+  unknown events. Lines without `v` are the pre-tattle ad-hoc format, read
+  through the aliases below.
+- **Don't re-derive.** Read the state with `derive()` from `src/ledger.ts` (pure
+  Node, no dependencies), or from any language through the CLI:
+
+  ```bash
+  node projects/tattle/src/cli.ts state  <ledger.jsonl>             # {schema, ledger, cursor, bad_lines, counts, items: [ItemState]}
+  node projects/tattle/src/cli.ts events <ledger.jsonl> [--since N] # {schema, ledger, cursor, bad_lines, events: [event + seq]}
+  ```
+
+  This needs Node ≥ 24.2. `cursor` works the same as in `ledger_read`, so a view
+  can poll `events --since <cursor>`.
+
 ## The ledger
 
 Append-only JSONL, one event per line. Lines written by tattle:
 
 | Field       | Events                          | Meaning                                         |
 |-------------|---------------------------------|-------------------------------------------------|
+| `v`         | all                             | line format version: `1`                        |
 | `ts`        | all                             | UTC ISO-8601, stamped by the tool               |
 | `by`        | all                             | author's session name, stamped by the tool      |
 | `event`     | all                             | one of the seven verbs                          |
@@ -136,12 +161,14 @@ Append-only JSONL, one event per line. Lines written by tattle:
 | `closes`    | checkpoint, integrated          | labels closed                                   |
 | `blocker`   | blocked                         | what blocks                                     |
 | `next`      | blocked                         | first step once unblocked                       |
+| `awaits`    | blocked                         | who can unblock it: `orchestrator` or `owner` (the human) |
 | `suggest`   | discovered                      | suggested id for the follow-up item             |
 | `note`      | queued, claimed, discovered, released | one line                                  |
 
 Readers also accept the ad-hoc keys earlier ledgers used (`id` for `item`,
-`depends-on`, `done-criteria`, `rows_closed`), so an existing ledger reads the
-same. Lines with other `event`s (e.g. an operator's `coordination` notes) are
+`depends-on`, `done-criteria`, and `rows_closed` for `closes`), so an existing
+ledger reads the same. A pre-tattle `blocked` line has no `awaits` and counts as
+awaiting the orchestrator. Lines with other `event`s (e.g. an operator's `coordination` notes) are
 shown but never change an item's state. Lines that are not JSON are counted
 (`bad_lines=N`) and keep their line number.
 
@@ -156,6 +183,27 @@ shown but never change an item's state. Lines that are not JSON are counted
 | `review`     | released with checkpoints: the orchestrator's turn to integrate |
 | `integrated` | done                                                            |
 
+Each item's derived state (`ItemState`; `null`/absent fields omitted in JSON):
+
+| Field          | Meaning                                                                        |
+|----------------|--------------------------------------------------------------------------------|
+| `id`, `status` | item id; one of the states above                                               |
+| `queued`       | false if the item only appeared through worker events                          |
+| `lane`, `depends`, `done`, `worktree` | from the latest `queued`                                |
+| `unmet`        | dependencies not yet integrated (empty unless `waiting`)                       |
+| `holder`       | worker holding it (claimed, or blocked without releasing)                      |
+| `branch`, `sha`| latest branch; latest checkpoint or integration sha                            |
+| `pending`      | checkpoints since last queued/integrated                                       |
+| `checkpoints`  | every checkpoint, oldest first: `{seq, ts, by, sha, evidence, receipt, branch, closes}` |
+| `integrated`   | latest integration: `{seq, ts, by, sha, evidence, closes}`                     |
+| `block`        | present exactly when `blocked`: `{seq, ts, by, blocker, next, awaits}`         |
+| `closes`       | every label closed by its checkpoints and integrations, first-seen order       |
+| `discovered`   | follow-ups found under it: `{seq, ts, by, note, suggest}`                      |
+| `firstSeq`, `lastSeq`, `updated` | first/last line touching the item; ts of the last         |
+
+Blockers waiting on the human are the items with `status: "blocked"` and
+`block.awaits: "owner"`.
+
 Transitions:
 
 - `queued` → `ready`/`waiting`. Re-queuing a live item only updates its metadata;
@@ -163,7 +211,7 @@ Transitions:
   unblocks it.
 - `claimed` → `claimed` (clears any blocker).
 - `checkpoint` → `claimed`, one more pending checkpoint.
-- `blocked` → `blocked` until the next `claimed`, `queued` or `integrated`.
+- `blocked` → `blocked` until the next `claimed`, `checkpoint`, `queued` or `integrated`.
 - `released` → `review` if checkpoints are pending; `blocked` stays `blocked`;
   otherwise back to `ready`/`waiting`.
 - `integrated` → `integrated`; pending checkpoints reset.
@@ -214,4 +262,5 @@ The sources are TypeScript that pi loads directly; tests run them under a pinned
 Node (`@nodejs_linux_x64`, type stripping) with `node:test`. `src/ledger.ts` (file
 format, state machine, rendering) and `src/config.ts` are pure Node;
 `src/extension.ts` takes its config path as an argument and is tested against a
-fake `pi`; `src/index.ts` is the pi entry point.
+fake `pi`; `src/index.ts` is the pi entry point; `src/cli.ts` is the JSON read
+side.

@@ -15,9 +15,23 @@ export type EventName = (typeof EVENTS)[number];
 export const STATUSES = ["blocked", "review", "claimed", "ready", "waiting", "integrated"] as const;
 export type Status = (typeof STATUSES)[number];
 
+/**
+ * Version of the line format tattle writes (the `v` key on every line). Within a
+ * version, changes are additive only: new optional keys, new event names. Renaming
+ * or removing a key, or changing what one means, bumps it. Lines without `v` are
+ * the ad-hoc pre-tattle format, read through the aliases in `normalize`.
+ */
+export const SCHEMA_VERSION = 1;
+
+/** Who a blocker is waiting on: the orchestrator can resolve it, or only the human owner can. */
+export const AWAITS = ["orchestrator", "owner"] as const;
+export type Awaits = (typeof AWAITS)[number];
+
 /** One ledger line, normalised. `seq` is the 1-based line number: the cursor unit. */
 export interface LedgerEvent {
 	seq: number;
+	/** Schema version of the line; 0 for pre-tattle lines without `v`. */
+	v: number;
 	ts: string;
 	by: string;
 	event: string;
@@ -34,28 +48,77 @@ export interface LedgerEvent {
 	note?: string;
 	blocker?: string;
 	next?: string;
+	awaits?: Awaits;
 	suggest?: string;
 }
 
+/** Where an event sits in the ledger, for linking back to it. */
+export interface Stamp {
+	seq: number;
+	ts: string;
+	by: string;
+}
+
+export interface Checkpoint extends Stamp {
+	sha?: string;
+	evidence?: string;
+	receipt?: string;
+	branch?: string;
+	closes: string[];
+}
+
+export interface Integration extends Stamp {
+	sha?: string;
+	evidence?: string;
+	closes: string[];
+}
+
+export interface Block extends Stamp {
+	blocker: string;
+	next?: string;
+	awaits: Awaits;
+}
+
+export interface Discovery extends Stamp {
+	note: string;
+	suggest?: string;
+}
+
+/**
+ * The derived state of one item: what `derive` returns and `tattle state` prints.
+ * Same stability rule as the line format: additive within SCHEMA_VERSION.
+ */
 export interface ItemState {
 	id: string;
 	status: Status;
+	/** False for items that only ever appeared through worker events (never queued). */
 	queued: boolean;
 	lane?: string;
 	depends: string[];
-	/** Dependencies not yet integrated (only meaningful while waiting). */
+	/** Dependencies not yet integrated; empty unless status is waiting. */
 	unmet: string[];
 	done?: string;
 	worktree?: string;
+	/** The worker holding the item (claimed, or blocked without releasing). */
 	holder?: string;
 	branch?: string;
+	/** Latest sha: of the last checkpoint, or of the integration. */
 	sha?: string;
 	/** Checkpoints since the item was last queued or integrated. */
 	pending: number;
-	blocker?: string;
-	discovered: number;
+	/** Every checkpoint, oldest first (across re-queues). */
+	checkpoints: Checkpoint[];
+	/** The latest integration, if any. */
+	integrated?: Integration;
+	/** Present exactly when status is blocked. */
+	block?: Block;
+	/** Every label closed by its checkpoints and integrations, first-seen order. */
+	closes: string[];
+	discovered: Discovery[];
 	firstSeq: number;
 	lastSeq: number;
+	/** ts of the last event on the item. */
+	updated: string;
 }
 
 /** Field order for rendering events: identity first, then evidence. */
@@ -69,6 +132,7 @@ const FIELDS: [keyof LedgerEvent, string][] = [
 	["closes", "closes"],
 	["blocker", "blk"],
 	["next", "next"],
+	["awaits", "awaits"],
 	["suggest", "new"],
 	["note", "note"],
 	["done", "done"],
@@ -99,6 +163,7 @@ function strs(v: unknown): string[] | undefined {
 export function normalize(seq: number, raw: Record<string, unknown>): LedgerEvent {
 	const ev: LedgerEvent = {
 		seq,
+		v: typeof raw.v === "number" && Number.isInteger(raw.v) ? raw.v : 0,
 		ts: str(raw.ts) ?? "",
 		by: str(raw.by) ?? "?",
 		event: str(raw.event) ?? "?",
@@ -119,6 +184,8 @@ export function normalize(seq: number, raw: Record<string, unknown>): LedgerEven
 	set("note", str(raw.note));
 	set("blocker", str(raw.blocker));
 	set("next", str(raw.next));
+	const awaits = str(raw.awaits);
+	set("awaits", (AWAITS as readonly string[]).includes(awaits ?? "") ? (awaits as Awaits) : undefined);
 	set("suggest", str(raw.suggest));
 	return ev;
 }
@@ -238,19 +305,23 @@ interface Acc extends Omit<ItemState, "status" | "unmet"> {
 	phase: Phase;
 }
 
+const stamp = (ev: LedgerEvent): Stamp => ({ seq: ev.seq, ts: ev.ts, by: ev.by });
+
 /**
  * Fold the event stream into one state per item. The machine:
  *
  *   queued      → open (ready if every dependency is integrated, else waiting);
- *                 a re-queue of a live item only updates its metadata
- *   claimed     → claimed by `by`
- *   checkpoint  → claimed (records sha, counts a pending checkpoint)
+ *                 a re-queue of a live item only updates its metadata, of an
+ *                 integrated item reopens it, of an unheld blocked item unblocks it
+ *   claimed     → claimed by `by` (clears any block)
+ *   checkpoint  → claimed (records the checkpoint, counts it pending)
  *   blocked     → blocked, until the next claim, queue or integration
  *   released    → review if checkpoints are pending, blocked stays blocked, else open
  *   integrated  → integrated (terminal until re-queued)
- *   discovered  → no state change; counted on the item it was found under
+ *   discovered  → no state change; recorded on the item it was found under
  *
- * Claims and checkpoints on an item that was never queued create it (queued=false).
+ * Claims, checkpoints and blocks on an item that was never queued create it
+ * (queued=false); a discovery or release on an unknown item does not.
  */
 export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 	const acc = new Map<string, Acc>();
@@ -259,11 +330,29 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 		if (!id) return undefined;
 		let a = acc.get(id);
 		if (!a && create) {
-			a = { id, phase: "open", queued: false, depends: [], pending: 0, discovered: 0, firstSeq: ev.seq, lastSeq: ev.seq };
+			a = {
+				id,
+				phase: "open",
+				queued: false,
+				depends: [],
+				pending: 0,
+				checkpoints: [],
+				closes: [],
+				discovered: [],
+				firstSeq: ev.seq,
+				lastSeq: ev.seq,
+				updated: ev.ts,
+			};
 			acc.set(id, a);
 		}
-		if (a) a.lastSeq = ev.seq;
+		if (a) {
+			a.lastSeq = ev.seq;
+			a.updated = ev.ts;
+		}
 		return a;
+	};
+	const close = (a: Acc, labels: string[] | undefined) => {
+		for (const l of labels ?? []) if (!a.closes.includes(l)) a.closes.push(l);
 	};
 	for (const ev of events) {
 		switch (ev.event) {
@@ -280,7 +369,7 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 				}
 				if (a.phase === "blocked" && !a.holder) {
 					a.phase = "open";
-					a.blocker = undefined;
+					a.block = undefined;
 				}
 				break;
 			}
@@ -288,7 +377,7 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 				const a = get(ev, true)!;
 				a.phase = "claimed";
 				a.holder = ev.by;
-				a.blocker = undefined;
+				a.block = undefined;
 				if (ev.branch) a.branch = ev.branch;
 				break;
 			}
@@ -297,16 +386,32 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 				if (a.phase !== "claimed") {
 					a.phase = "claimed";
 					a.holder ??= ev.by;
+					a.block = undefined;
 				}
 				a.pending += 1;
 				if (ev.sha) a.sha = ev.sha;
 				if (ev.branch) a.branch = ev.branch;
+				a.checkpoints.push({
+					...stamp(ev),
+					sha: ev.sha,
+					evidence: ev.evidence,
+					receipt: ev.receipt,
+					branch: ev.branch,
+					closes: ev.closes ?? [],
+				});
+				close(a, ev.closes);
 				break;
 			}
 			case "blocked": {
 				const a = get(ev, true)!;
 				a.phase = "blocked";
-				a.blocker = ev.blocker ?? ev.note ?? "";
+				a.holder ??= ev.by;
+				a.block = {
+					...stamp(ev),
+					blocker: ev.blocker ?? ev.note ?? "",
+					next: ev.next,
+					awaits: ev.awaits ?? "orchestrator",
+				};
 				break;
 			}
 			case "released": {
@@ -320,14 +425,16 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 				const a = get(ev, true)!;
 				a.phase = "integrated";
 				a.holder = undefined;
-				a.blocker = undefined;
+				a.block = undefined;
 				a.pending = 0;
 				if (ev.sha) a.sha = ev.sha;
+				a.integrated = { ...stamp(ev), sha: ev.sha, evidence: ev.evidence, closes: ev.closes ?? [] };
+				close(a, ev.closes);
 				break;
 			}
 			case "discovered": {
 				const a = get(ev, false);
-				if (a) a.discovered += 1;
+				if (a) a.discovered.push({ ...stamp(ev), note: ev.note ?? "", suggest: ev.suggest });
 				break;
 			}
 			default:
@@ -338,9 +445,7 @@ export function derive(events: LedgerEvent[]): Map<string, ItemState> {
 	for (const a of acc.values()) {
 		const { phase, ...rest } = a;
 		const unmet = a.depends.filter((d) => acc.get(d)?.phase !== "integrated");
-		let status: Status;
-		if (phase === "open") status = unmet.length ? "waiting" : "ready";
-		else status = phase;
+		const status: Status = phase === "open" ? (unmet.length ? "waiting" : "ready") : phase;
 		out.set(a.id, { ...rest, status, unmet: status === "waiting" ? unmet : [] });
 	}
 	return out;
@@ -377,7 +482,7 @@ export function formatEvent(ev: LedgerEvent, max = 160): string {
 	if (ev.item) parts.push(ev.item);
 	for (const [k, label] of FIELDS) {
 		const v = ev[k];
-		if (v === undefined) continue;
+		if (v === undefined || (k === "awaits" && v === "orchestrator")) continue;
 		if (k === "sha") parts.push(`sha=${shortSha(v as string)}`);
 		else if (Array.isArray(v)) parts.push(`${label}=${v.length ? v.map((x) => val(x, max)).join(",") : "-"}`);
 		else parts.push(`${label}=${val(String(v), max)}`);
@@ -395,9 +500,13 @@ export function formatItem(it: ItemState, full = false): string {
 	if (it.sha) parts.push(`sha=${shortSha(it.sha)}`);
 	if (it.pending && it.status !== "integrated") parts.push(`ckpts=${it.pending}`);
 	if (it.unmet.length) parts.push(`unmet=${it.unmet.join(",")}`);
-	if (it.blocker !== undefined && it.status === "blocked") parts.push(`blk=${val(it.blocker || "-", max)}`);
-	if (it.discovered) parts.push(`found=${it.discovered}`);
+	if (it.block) {
+		parts.push(`blk=${val(it.block.blocker || "-", max)}`);
+		if (it.block.awaits === "owner") parts.push("awaits=owner");
+	}
+	if (it.discovered.length) parts.push(`found=${it.discovered.length}`);
 	if (full) {
+		if (it.closes.length) parts.push(`closes=${it.closes.join(",")}`);
 		if (it.branch) parts.push(`branch=${it.branch}`);
 		if (it.depends.length) parts.push(`deps=${it.depends.join(",")}`);
 		if (it.worktree) parts.push(`wt=${it.worktree}`);

@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "tattle ledger line, v1",
+  "description": "One line of a tattle ledger (JSONL). Additive changes only within v1; readers must ignore unknown keys and unknown events.",
+  "type": "object",
+  "required": [
+    "v",
+    "ts",
+    "by",
+    "event",
+    "item"
+  ],
+  "properties": {
+    "v": {
+      "const": 1,
+      "description": "Line format version"
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601, stamped by the tool"
+    },
+    "by": {
+      "type": "string",
+      "description": "Author: the writing session's name"
+    },
+    "event": {
+      "enum": [
+        "queued",
+        "integrated",
+        "claimed",
+        "checkpoint",
+        "discovered",
+        "blocked",
+        "released"
+      ]
+    },
+    "item": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+#-]{0,127}$",
+      "description": "Item id"
+    },
+    "lane": {
+      "type": "string",
+      "description": "queued: workstream"
+    },
+    "depends": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "queued: item ids that must be integrated first"
+    },
+    "done": {
+      "type": "string",
+      "description": "queued: done-criteria"
+    },
+    "worktree": {
+      "type": "string",
+      "description": "queued: where the item is worked"
+    },
+    "branch": {
+      "type": "string",
+      "description": "claimed, checkpoint: branch the work is on"
+    },
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,64}$",
+      "description": "checkpoint, integrated: commit"
+    },
+    "evidence": {
+      "type": "string",
+      "description": "checkpoint, integrated: one line of evidence"
+    },
+    "receipt": {
+      "type": "string",
+      "description": "checkpoint: path of the full receipt/log"
+    },
+    "closes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "checkpoint, integrated: acceptance labels closed (pre-tattle alias: rows_closed)"
+    },
+    "blocker": {
+      "type": "string",
+      "description": "blocked: what blocks"
+    },
+    "next": {
+      "type": "string",
+      "description": "blocked: first step once unblocked"
+    },
+    "awaits": {
+      "enum": [
+        "orchestrator",
+        "owner"
+      ],
+      "description": "blocked: who can unblock it"
+    },
+    "suggest": {
+      "type": "string",
+      "description": "discovered: suggested id for the follow-up item"
+    },
+    "note": {
+      "type": "string",
+      "description": "one line"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "queued"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "done"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "integrated"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "sha"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "checkpoint"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "sha",
+          "evidence",
+          "receipt"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "discovered"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "note"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "const": "blocked"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "blocker",
+          "awaits"
+        ]
+      }
+    }
+  ]
+}

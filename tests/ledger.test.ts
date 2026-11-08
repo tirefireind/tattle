@@ -12,7 +12,7 @@ const run = promisify(execFile);
 
 let seq = 0;
 const ev = (event: string, item: string, extra: Record<string, unknown> = {}) =>
-	normalize(++seq, { ts: "2026-11-08T08:00:00Z", by: "w1", event, item, ...extra });
+	normalize(++seq, { v: 1, ts: "2026-11-08T08:00:00Z", by: "w1", event, item, ...extra });
 
 test("normalize reads the ad-hoc shapes earlier ledgers used", () => {
 	const e = normalize(3, {
@@ -28,6 +28,7 @@ test("normalize reads the ad-hoc shapes earlier ledgers used", () => {
 	assert.deepEqual(e.depends, ["b"]);
 	assert.equal(e.done, "do it");
 	assert.equal(e.closes, undefined, "empty closes is dropped");
+	assert.equal(e.v, 0, "lines without v are pre-tattle");
 	assert.deepEqual(normalize(4, { event: "queued", item: "x", depends: [] }).depends, [], "empty depends is kept");
 });
 
@@ -53,7 +54,10 @@ test("derive: the item state machine", () => {
 	const review = [...ckpt, ev("discovered", "a", { note: "more" }), ev("released", "a")];
 	assert.equal(s(review, "a")?.status, "review");
 	assert.equal(s(review, "a")?.holder, undefined);
-	assert.equal(s(review, "a")?.discovered, 1);
+	assert.deepEqual(
+		s(review, "a")?.discovered.map((d) => d.note),
+		["more"],
+	);
 
 	const done = [...review, ev("integrated", "a", { sha: "7654321" })];
 	assert.equal(s(done, "a")?.status, "integrated");
@@ -64,6 +68,19 @@ test("derive: the item state machine", () => {
 	assert.equal(s(requeued, "a")?.status, "ready");
 	assert.equal(s(requeued, "a")?.lane, "L", "a re-queue without lane keeps the lane");
 
+	// the record a burn-down view needs: every checkpoint, the integration, closures
+	const full = s([...review, ev("checkpoint", "a", { sha: "89abcde", closes: ["row-2"] }), ev("integrated", "a", { sha: "fedcba9", rows_closed: ["row-1", "row-2"] })], "a")!;
+	assert.deepEqual(
+		full.checkpoints.map((c) => [c.sha, c.by, c.closes]),
+		[
+			["1234567", "w1", []],
+			["89abcde", "w1", ["row-2"]],
+		],
+	);
+	assert.equal(full.integrated?.sha, "fedcba9");
+	assert.deepEqual(full.closes, ["row-2", "row-1"]);
+	assert.equal(full.updated, "2026-11-08T08:00:00Z");
+
 	// released without a checkpoint goes back to the pool
 	const gaveUp = [...claimed, ev("released", "a")];
 	assert.equal(s(gaveUp, "a")?.status, "ready");
@@ -71,10 +88,12 @@ test("derive: the item state machine", () => {
 	// blocked survives the release, clears on the next claim
 	const blocked = [...claimed, ev("blocked", "a", { blocker: "need API" }), ev("released", "a")];
 	assert.equal(s(blocked, "a")?.status, "blocked");
-	assert.equal(s(blocked, "a")?.blocker, "need API");
+	assert.equal(s(blocked, "a")?.block?.blocker, "need API");
+	assert.equal(s(blocked, "a")?.block?.awaits, "orchestrator", "awaits defaults to the orchestrator");
+	assert.equal(s([...claimed, ev("blocked", "a", { blocker: "x", awaits: "owner" })], "a")?.block?.awaits, "owner");
 	const reclaimed = [...blocked, ev("claimed", "a")];
 	assert.equal(s(reclaimed, "a")?.status, "claimed");
-	assert.equal(s(reclaimed, "a")?.blocker, undefined);
+	assert.equal(s(reclaimed, "a")?.block, undefined);
 	// a re-queue (e.g. with new done-criteria) also unblocks an unheld item
 	assert.equal(s([...blocked, ev("queued", "a", { done: "narrower" })], "a")?.status, "ready");
 

@@ -80,6 +80,7 @@ test("the full orchestrator/worker round trip, tersely", async () => {
 
 	const recs = lines(ledger);
 	assert.deepEqual(recs[3], {
+		v: 1,
 		ts: "2026-11-08T08:00:01.000Z",
 		by: "worker-1",
 		event: "checkpoint",
