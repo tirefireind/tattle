@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "tattle read-side document, v1",
+  "description": "What `tattle state|events|snapshot <ledger>` prints: the derived state of a ledger and/or its normalised events. This file is the boundary between tattle (which writes and derives) and every reader (arson and anything else): tattle's output is tested against it, and readers validate what they read against it. Within v1 changes are additive only, and a new field lands here in the same change that emits it (nothing outside this file may appear).",
+  "type": "object",
+  "required": ["schema", "kind", "ledger", "cursor", "bad_lines"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": 1,
+      "description": "Version of this document and of the line format it was derived with"
+    },
+    "kind": {
+      "enum": ["state", "events", "snapshot"],
+      "description": "Which command produced it: `state` has counts and items, `events` has events, `snapshot` has all three, from one read of the file"
+    },
+    "ledger": {
+      "type": "string",
+      "description": "Path of the ledger file read"
+    },
+    "cursor": {
+      "$ref": "#/$defs/count",
+      "description": "Number of complete lines read: pass it as `--since` to get only newer events"
+    },
+    "bad_lines": {
+      "$ref": "#/$defs/count",
+      "description": "How many complete lines are not JSON objects; each takes a line number but carries no event"
+    },
+    "counts": {
+      "type": "object",
+      "description": "Items per status",
+      "required": ["blocked", "review", "claimed", "ready", "waiting", "integrated"],
+      "additionalProperties": false,
+      "properties": {
+        "blocked": { "$ref": "#/$defs/count" },
+        "review": { "$ref": "#/$defs/count" },
+        "claimed": { "$ref": "#/$defs/count" },
+        "ready": { "$ref": "#/$defs/count" },
+        "waiting": { "$ref": "#/$defs/count" },
+        "integrated": { "$ref": "#/$defs/count" }
+      }
+    },
+    "items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/item" },
+      "description": "Every item's derived state, in order of first appearance"
+    },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/event" },
+      "description": "Normalised events, oldest first"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "state" } } },
+      "then": { "required": ["counts", "items"], "not": { "required": ["events"] } }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "events" } } },
+      "then": {
+        "required": ["events"],
+        "allOf": [{ "not": { "required": ["counts"] } }, { "not": { "required": ["items"] } }]
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "snapshot" } } },
+      "then": { "required": ["counts", "items", "events"] }
+    }
+  ],
+  "$defs": {
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based line number in the ledger, the same as `wc -l`"
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "labels": { "type": "array", "items": { "type": "string" } },
+    "status": { "enum": ["blocked", "review", "claimed", "ready", "waiting", "integrated"] },
+    "awaits": {
+      "enum": ["orchestrator", "owner"],
+      "description": "Who can unblock: the orchestrator, or only the human owner"
+    },
+    "event": {
+      "type": "object",
+      "description": "One ledger line, normalised: canonical names, pre-tattle aliases resolved, empty lists dropped (except `depends`)",
+      "required": ["seq", "v", "ts", "by", "event"],
+      "additionalProperties": false,
+      "properties": {
+        "seq": { "$ref": "#/$defs/seq" },
+        "v": { "type": "integer", "minimum": 0, "description": "Line format version; 0 for pre-tattle lines without `v`" },
+        "ts": { "type": "string", "description": "As written; pre-tattle lines may hold a malformed timestamp" },
+        "by": { "type": "string", "description": "Author, `?` when the line has none" },
+        "event": { "type": "string", "description": "Any event name: readers show unknown ones and derive nothing from them" },
+        "item": { "type": "string" },
+        "lane": { "type": "string" },
+        "depends": { "$ref": "#/$defs/labels" },
+        "done": { "type": "string" },
+        "worktree": { "type": "string" },
+        "branch": { "type": "string" },
+        "sha": { "type": "string" },
+        "evidence": { "type": "string" },
+        "receipt": { "type": "string" },
+        "closes": { "$ref": "#/$defs/labels", "minItems": 1 },
+        "note": { "type": "string" },
+        "blocker": { "type": "string" },
+        "next": { "type": "string" },
+        "awaits": { "$ref": "#/$defs/awaits" },
+        "suggest": { "type": "string" }
+      }
+    },
+    "stamp": {
+      "type": "object",
+      "required": ["seq", "ts", "by"],
+      "properties": {
+        "seq": { "$ref": "#/$defs/seq" },
+        "ts": { "type": "string" },
+        "by": { "type": "string" }
+      }
+    },
+    "checkpoint": {
+      "allOf": [{ "$ref": "#/$defs/stamp" }],
+      "required": ["closes"],
+      "unevaluatedProperties": false,
+      "properties": {
+        "sha": { "type": "string" },
+        "evidence": { "type": "string" },
+        "receipt": { "type": "string" },
+        "branch": { "type": "string" },
+        "closes": { "$ref": "#/$defs/labels" }
+      }
+    },
+    "integration": {
+      "allOf": [{ "$ref": "#/$defs/stamp" }],
+      "required": ["closes"],
+      "unevaluatedProperties": false,
+      "properties": {
+        "sha": { "type": "string" },
+        "evidence": { "type": "string" },
+        "closes": { "$ref": "#/$defs/labels" }
+      }
+    },
+    "block": {
+      "allOf": [{ "$ref": "#/$defs/stamp" }],
+      "required": ["blocker", "awaits"],
+      "unevaluatedProperties": false,
+      "properties": {
+        "blocker": { "type": "string" },
+        "next": { "type": "string" },
+        "awaits": { "$ref": "#/$defs/awaits" }
+      }
+    },
+    "discovery": {
+      "allOf": [{ "$ref": "#/$defs/stamp" }],
+      "required": ["note"],
+      "unevaluatedProperties": false,
+      "properties": {
+        "note": { "type": "string" },
+        "suggest": { "type": "string" }
+      }
+    },
+    "item": {
+      "type": "object",
+      "description": "One item's derived state (`ItemState` in pi/src/ledger.ts)",
+      "required": [
+        "id",
+        "status",
+        "queued",
+        "depends",
+        "unmet",
+        "pending",
+        "checkpoints",
+        "closes",
+        "discovered",
+        "firstSeq",
+        "lastSeq",
+        "updated"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "status": { "$ref": "#/$defs/status" },
+        "queued": { "type": "boolean", "description": "False for items that only ever appeared through worker events" },
+        "lane": { "type": "string", "description": "From the latest `queued`" },
+        "depends": { "$ref": "#/$defs/labels", "description": "From the latest `queued`" },
+        "unmet": { "$ref": "#/$defs/labels", "description": "Dependencies not yet integrated; empty unless waiting" },
+        "done": { "type": "string", "description": "Done-criteria, from the latest `queued`" },
+        "worktree": { "type": "string", "description": "From the latest `queued`" },
+        "holder": { "type": "string", "description": "The worker holding it: claimed, or blocked without releasing" },
+        "branch": { "type": "string", "description": "Latest branch" },
+        "sha": { "type": "string", "description": "Of the last checkpoint, or of the integration" },
+        "pending": { "$ref": "#/$defs/count", "description": "Checkpoints since last queued or integrated" },
+        "checkpoints": { "type": "array", "items": { "$ref": "#/$defs/checkpoint" }, "description": "Every checkpoint, oldest first, across re-queues" },
+        "integrated": { "$ref": "#/$defs/integration", "description": "The latest integration" },
+        "block": { "$ref": "#/$defs/block", "description": "Present exactly when status is blocked" },
+        "closes": { "$ref": "#/$defs/labels", "description": "Every label closed by its checkpoints and integrations, first-seen order" },
+        "discovered": { "type": "array", "items": { "$ref": "#/$defs/discovery" } },
+        "firstSeq": { "$ref": "#/$defs/seq" },
+        "lastSeq": { "$ref": "#/$defs/seq" },
+        "updated": { "type": "string", "description": "ts of the last event on the item" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "blocked" } } },
+          "then": { "required": ["block"] },
+          "else": { "not": { "required": ["block"] } }
+        },
+        {
+          "if": { "properties": { "status": { "const": "waiting" } } },
+          "then": { "properties": { "unmet": { "minItems": 1 } } },
+          "else": { "properties": { "unmet": { "maxItems": 0 } } }
+        },
+        {
+          "if": { "properties": { "status": { "const": "integrated" } } },
+          "then": { "required": ["integrated"], "properties": { "pending": { "const": 0 } } }
+        }
+      ]
+    }
+  }
+}

@@ -1,145 +1,60 @@
 # tattle
 
-A [pi](https://pi.dev) package that gives orchestrators and their worker agents a
-small, terse protocol for talking through a shared ledger file, instead of
-`printf '<json>' >> ledger.jsonl` and an orchestrator polling with `tail`.
+A ledger protocol for agents that coordinate through append-only files, and the
+human who has to watch them do it. An orchestrator queues items, workers claim,
+checkpoint, block and release them, and the orchestrator integrates; everyone
+appends one JSON line per event to `<repo>/.tmp/ledgers/<name>.jsonl`.
 
-- One tool per verb. The model supplies the fields; the tool stamps `ts` and `by`
-  and picks the file. The model never supplies a path.
-- Tool output is one line per event or item.
-- A session configured as a **broker** is woken (a user message) when workers
-  append events worth reacting to.
+Two parts, on either side of one boundary:
 
-For a persona prompt, one line is enough:
+| Part | What | Who uses it |
+|---|---|---|
+| [`pi/`](pi/README.md) | The pi package: one `ledger_*` tool per verb, broker wake, and the only implementation of the state machine (`src/ledger.ts`), exposed to everything else through `src/cli.ts`. TypeScript. | The agents |
+| [`arson/`](arson/README.md) | The state viewer: a read-only web page per ledger showing what needs the owner, who holds what, and the acceptance burn-down. Python. | The human owner |
+| [`schema/`](schema) | The boundary: `event.v1` (a ledger line) and `state.v1` (what the CLI prints). | Both |
 
-> Report progress with the `ledger_*` tools (claim → checkpoint/discover/block → release); never edit the ledger with bash.
+arson never reads a ledger line or derives a state itself. It runs tattle's CLI
+and validates every document against `schema/state.v1.schema.json` before using
+it, so the two cannot drift apart:
 
-## Install
+- tattle's tests check that every line its tools write fits `event.v1`, and
+  every CLI document declares exactly what `state.v1` declares;
+- arson's tests run the real CLI under the same pinned Node and validate its
+  output with a complete JSON Schema validator; they also check that arson's
+  models declare exactly the schema's fields, and that the schema rejects
+  inconsistent states (blocked with no blocker, waiting with nothing unmet, …);
+- at runtime arson refuses any document that does not validate, and says so on
+  the page.
 
-From a checkout of this repo, on the host that runs pi:
+## The contract
 
-```bash
-pi install /path/to/source/projects/tattle
-```
-
-That adds the local path to `~/.pi/agent/settings.json` `packages` (pi loads a local
-package in place, so a `git pull` updates it; `/reload` picks the change up). Then
-write `~/.pi/agent/tattle.json` (see below). tattle replaces the
-`ledger-watch.ts` prototype: remove that file in the same change, or a broker gets
-woken twice.
-
-Sub-agent personas whose front matter restricts `tools:` need the ledger tools
-listed there too, e.g. `tools: read, bash, edit, write, ledger_claim,
-ledger_checkpoint, ledger_discover, ledger_block, ledger_release, ledger_read`.
-
-## Configuration: `~/.pi/agent/tattle.json`
-
-```json
-{
-  "dir": "/home/me/src/project/.tmp/ledgers",
-  "default": "pr1089",
-  "brokers": { "pr1089-director": ["pr1089"] },
-  "wake": ["checkpoint", "blocked", "discovered", "released"],
-  "pollMs": 5000
-}
-```
-
-| Key       | Meaning                                                                                             |
-|-----------|-----------------------------------------------------------------------------------------------------|
-| `dir`     | Absolute path of the ledger directory. Every ledger is `<dir>/<name>.jsonl`; nothing else is written. |
-| `default` | Ledger used when a tool call names none. Optional.                                                 |
-| `brokers` | Session name → ledger name(s) that session brokers. Optional.                                      |
-| `wake`    | Events that wake a broker. Default as shown.                                                       |
-| `pollMs`  | Broker poll interval, ≥ 250. Default 5000.                                                         |
-
-The file lives in pi's agent dir (`$PI_CODING_AGENT_DIR` if set), which sandboxes
-may mount read-only: tattle only reads it, and re-reads it on every call, so edits
-apply without `/reload`. Without a config the tools are deactivated, so an
-unconfigured session pays nothing for them in its prompt. `/tattle` shows the
-config, the session's identity and the broker's state.
-
-Sandboxed workers need `dir` bound read-write. If it is missing, every call fails
-with "ledger dir … is missing (not bound into this sandbox?)" rather than
-creating a private copy nobody else can see.
-
-Identity (`by`) is the pi session name, falling back to `$PI_SUBAGENT_NAME` (set by
-pi-interactive-subagents), then `anon`.
-
-## Tools
-
-| Tool                | Who          | Writes       | Required fields                         | Optional                          |
-|---------------------|--------------|--------------|-----------------------------------------|-----------------------------------|
-| `ledger_queue`      | orchestrator | `queued`     | `item`, `done`                          | `lane`, `depends`, `worktree`, `note` |
-| `ledger_integrate`  | orchestrator | `integrated` | `item`, `sha`                           | `evidence`, `closes`              |
-| `ledger_claim`      | worker       | `claimed`    | `item`                                  | `branch`, `note`, `steal`         |
-| `ledger_checkpoint` | worker       | `checkpoint` | `item`, `sha`, `evidence`, `receipt`    | `branch`, `closes`                |
-| `ledger_discover`   | worker       | `discovered` | `item` (found under), `note`            | `suggest` (id for the new item)   |
-| `ledger_block`      | worker       | `blocked`    | `item`, `blocker`                       | `next`, `awaits` (`owner`/`orchestrator`) |
-| `ledger_release`    | worker       | `released`   | `item`                                  | `note`                            |
-| `ledger_read`       | anyone       | —            | —                                       | `view`, `since`, `item`, `lane`, `status`, `by`, `limit` |
-
-Every tool also takes `ledger` (a bare name; default from config). Free-text fields
-are collapsed to one line and capped (300 chars; 600 for `done`): a ledger line
-points at evidence, it is not the evidence. Rules the write tools enforce:
-
-- `queued` is the only event that may create a ledger file; a worker's typo'd
-  ledger name fails instead of forking the protocol.
-- `claimed` is refused while someone else holds the item (pass `steal: true` only
-  when that worker is known to be gone) and on an integrated item (re-queue first).
-- Claims on items that were never queued, claims on items with unmet
-  dependencies, and checkpoints/releases by a non-holder are allowed, but the
-  answer says so (`! …`).
-
-Write answers are one line, the event's position and the item's new state:
-
-```
-pr1089#131 checkpoint source-capsule-contact claimed @capsule-contact-continue lane=source sha=31798fb37a ckpts=1
-```
-
-### Reading: `ledger_read`
-
-`view: "events"` (default) lists events; `view: "items"` lists derived item states
-(most urgent first; integrated items only with `status: "integrated"`). Filters:
-`item` (shows that item in full, `done` criteria included), `lane`, `status` (the
-item's current state), `by`.
-
-The **cursor** is a line number (1-based, the same as `wc -l`). Every answer starts
-with `<ledger> cursor=N <counts>`; pass `since: N` next time to get only newer
-events, oldest first. If more than `limit` are new, the answer stops early and
-tells you the cursor to continue from, so nothing is skipped. Without `since` you
-get the last `limit` events.
-
-```
-pr1089 cursor=133 blocked=1 review=1 claimed=3 ready=8 waiting=98 integrated=1
-#132 11-08 08:31 population-continue blocked population-roster blk="needs Server/full-reference harness" next="ask director"
-#133 11-08 08:33 capsule-contact-continue released source-capsule-contact
-```
-
-## Schema v1
-
-This is the contract other readers (e.g. a burn-down view) build on.
+### Schema v1
 
 - **Lines** are specified by [`schema/event.v1.schema.json`](schema/event.v1.schema.json).
   Every line tattle writes carries `"v": 1` and validates against it (tested).
-- **Derived state** (`ItemState` in [`src/ledger.ts`](src/ledger.ts)) is
-  specified below.
+- **Read-side documents** (what the CLI prints: derived state, normalised
+  events, or both) are specified by
+  [`schema/state.v1.schema.json`](schema/state.v1.schema.json). It declares every
+  field, and nothing else may appear (`additionalProperties: false`): a new
+  field lands in the schema in the same change that emits it.
 - **Stability:** within v1, changes are additive only: new optional keys, new
   event names, new derived fields. Renaming or removing a key, or changing what
   one means, bumps `v` and the schema file. Readers must ignore unknown keys and
   unknown events. Lines without `v` are the pre-tattle ad-hoc format, read
   through the aliases below.
-- **Don't re-derive.** Read the state with `derive()` from `src/ledger.ts` (pure
-  Node, no dependencies), or from any language through the CLI:
+- **Don't re-derive.** Read the state with `derive()` from `pi/src/ledger.ts`
+  (pure Node, no dependencies), or from any language through the CLI:
 
   ```bash
-  node projects/tattle/src/cli.ts state  <ledger.jsonl>             # {schema, ledger, cursor, bad_lines, counts, items: [ItemState]}
-  node projects/tattle/src/cli.ts events <ledger.jsonl> [--since N] # {schema, ledger, cursor, bad_lines, events: [event + seq]}
+  node projects/tattle/pi/src/cli.ts state    <ledger.jsonl>             # {schema, kind, ledger, cursor, bad_lines, counts, items}
+  node projects/tattle/pi/src/cli.ts events   <ledger.jsonl> [--since N] # {schema, kind, ledger, cursor, bad_lines, events}
+  node projects/tattle/pi/src/cli.ts snapshot <ledger.jsonl>             # all of it, from one read of the file
   ```
 
   This needs Node ≥ 24.2. `cursor` works the same as in `ledger_read`, so a view
   can poll `events --since <cursor>`.
 
-## The ledger
+### The ledger
 
 Append-only JSONL, one event per line. Lines written by tattle:
 
@@ -172,7 +87,7 @@ awaiting the orchestrator. Lines with other `event`s (e.g. an operator's `coordi
 shown but never change an item's state. Lines that are not JSON are counted
 (`bad_lines=N`) and keep their line number.
 
-### Derived item states
+#### Derived item states
 
 | State        | Meaning                                                         |
 |--------------|-----------------------------------------------------------------|
@@ -183,7 +98,7 @@ shown but never change an item's state. Lines that are not JSON are counted
 | `review`     | released with checkpoints: the orchestrator's turn to integrate |
 | `integrated` | done                                                            |
 
-Each item's derived state (`ItemState`; `null`/absent fields omitted in JSON):
+Each item's derived state (`ItemState`, the `item` definition in the state schema; absent fields are omitted):
 
 | Field          | Meaning                                                                        |
 |----------------|--------------------------------------------------------------------------------|
@@ -218,49 +133,8 @@ Transitions:
 - `discovered` changes nothing; it is counted on the item (`found=N`) and wakes
   the broker so it can queue the follow-up.
 
-### Concurrency
-
-Each event is one `write(2)` of one line on an `O_APPEND` descriptor, so writers in
-different processes (and `printf >>` from a shell) never interleave inside a line;
-a test races eight processes to check it. Ledger files that are symlinks are
-refused. Readers only consume complete lines, so a half-written line is read on
-the next pass. If a foreign writer dies mid-line, the next event is glued onto
-the fragment; the reader recovers it.
-
-## Broker wake
-
-A session whose name is a key of `brokers` polls its ledgers every `pollMs`. When
-other sessions append events listed in `wake`, it gets one user message per poll,
-as a new turn when idle or `deliverAs: "followUp"` while it is working:
-
-```
-tattle: pr1089 +2 cursor=133
-#132 11-08 08:31 population-continue blocked population-roster blk="needs Server/full-reference harness"
-#133 11-08 08:33 capsule-contact-continue released source-capsule-contact
-= population-roster blocked @population-continue lane=native blk="needs Server/full-reference harness"
-= source-capsule-contact review lane=source sha=31798fb37a ckpts=1
-```
-
-- The broker's own events never wake it. At most 25 events are shown per ledger;
-  the rest are a `ledger_read since=…` away.
-- The cursor is saved in the session (a `tattle-cursor` custom entry), so a
-  restarted or resumed broker is woken for what it missed instead of skipping it.
-  A session that has never brokered starts at the end of the ledger.
-- The timer is `unref()`'d (a `pi -p` or RPC broker still exits), lives in a
-  process-wide registry keyed by session, and is replaced, never doubled, by
-  `/reload`.
-- The role follows the session's name: a session renamed into (or out of) a
-  broker role starts (or stops) polling.
-
 ## Development
 
 ```bash
 bazel test //projects/tattle/...
 ```
-
-The sources are TypeScript that pi loads directly; tests run them under a pinned
-Node (`@nodejs_linux_x64`, type stripping) with `node:test`. `src/ledger.ts` (file
-format, state machine, rendering) and `src/config.ts` are pure Node;
-`src/extension.ts` takes its config path as an argument and is tested against a
-fake `pi`; `src/index.ts` is the pi entry point; `src/cli.ts` is the JSON read
-side.

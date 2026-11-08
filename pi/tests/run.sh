@@ -22,7 +22,7 @@ node="$(rlocation "$1")"
   echo "FAIL: node not found via rlocation: $1" >&2
   exit 1
 }
-pkg="$(dirname "$(rlocation _main/projects/tattle/package.json)")"
+pkg="$(dirname "$(rlocation _main/projects/tattle/pi/package.json)")"
 cd "${pkg}"
 shopt -s nullglob
 suites=(tests/*.test.ts)
