@@ -162,7 +162,9 @@ The sources are TypeScript that pi loads directly; tests run them under a pinned
 Node (`@nodejs_linux_x64`, type stripping) with `node:test`. `src/ledger.ts` (file
 format, state machine, rendering) and `src/config.ts` are pure Node;
 `src/extension.ts` takes its config path as an argument and is tested against a
-fake `pi`; `src/index.ts` is the pi entry point; `src/cli.ts` is the JSON read
-side. `tests/schema.test.ts` checks every line the tools write against
-`../schema/event.v1.schema.json` and every CLI document against
-`../schema/state.v1.schema.json`.
+fake `pi`; `src/index.ts` is the pi entry point; `src/schema.ts` checks lines
+and documents against `../schema`. `tests/schema.test.ts` checks every line the
+tools write against `event.v1` and every `tattlectl` document against `state.v1`.
+
+People read ledgers with [`tattlectl`](../ctl/README.md), which prints the same
+views `ledger_read` gives agents.

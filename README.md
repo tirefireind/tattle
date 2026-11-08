@@ -5,21 +5,22 @@ human who has to watch them do it. An orchestrator queues items, workers claim,
 checkpoint, block and release them, and the orchestrator integrates; everyone
 appends one JSON line per event to `<repo>/.tmp/ledgers/<name>.jsonl`.
 
-Two parts, on either side of one boundary:
+Three parts, on either side of one boundary:
 
 | Part | What | Who uses it |
 |---|---|---|
-| [`pi/`](pi/README.md) | The pi package: one `ledger_*` tool per verb, broker wake, and the only implementation of the state machine (`src/ledger.ts`), exposed to everything else through `src/cli.ts`. TypeScript. | The agents |
+| [`pi/`](pi/README.md) | The pi package: one `ledger_*` tool per verb, broker wake, and the only implementation of the state machine (`src/ledger.ts`). TypeScript. | The agents |
+| [`ctl/`](ctl/README.md) | `tattlectl`: that state machine for people and scripts. `items`, `log`, `show` print what `ledger_read` gives an agent; `check` lints hand-written lines; `state`, `events`, `snapshot` print the JSON documents `state.v1` specifies. Read-only. | The owner, scripts, arson |
 | [`arson/`](arson/README.md) | The state viewer: a read-only web page per ledger showing what needs the owner, who holds what, and the acceptance burn-down. Python. | The human owner |
-| [`schema/`](schema) | The boundary: `event.v1` (a ledger line) and `state.v1` (what the CLI prints). | Both |
+| [`schema/`](schema) | The boundary: `event.v1` (a ledger line) and `state.v1` (what `tattlectl` prints). | All |
 
-arson never reads a ledger line or derives a state itself. It runs tattle's CLI
-and validates every document against `schema/state.v1.schema.json` before using
-it, so the two cannot drift apart:
+arson never reads a ledger line or derives a state itself. It runs `tattlectl
+snapshot` and validates every document against `schema/state.v1.schema.json`
+before using it, so the two cannot drift apart:
 
 - tattle's tests check that every line its tools write fits `event.v1`, and
-  every CLI document declares exactly what `state.v1` declares;
-- arson's tests run the real CLI under the same pinned Node and validate its
+  every `tattlectl` document declares exactly what `state.v1` declares;
+- arson's tests run the real `tattlectl` under the same pinned Node and validate its
   output with a complete JSON Schema validator; they also check that arson's
   models declare exactly the schema's fields, and that the schema rejects
   inconsistent states (blocked with no blocker, waiting with nothing unmet, …);
@@ -32,7 +33,7 @@ it, so the two cannot drift apart:
 
 - **Lines** are specified by [`schema/event.v1.schema.json`](schema/event.v1.schema.json).
   Every line tattle writes carries `"v": 1` and validates against it (tested).
-- **Read-side documents** (what the CLI prints: derived state, normalised
+- **Read-side documents** (what `tattlectl` prints: derived state, normalised
   events, or both) are specified by
   [`schema/state.v1.schema.json`](schema/state.v1.schema.json). It declares every
   field, and nothing else may appear (`additionalProperties: false`): a new
@@ -43,12 +44,12 @@ it, so the two cannot drift apart:
   unknown events. Lines without `v` are the pre-tattle ad-hoc format, read
   through the aliases below.
 - **Don't re-derive.** Read the state with `derive()` from `pi/src/ledger.ts`
-  (pure Node, no dependencies), or from any language through the CLI:
+  (pure Node, no dependencies), or from any language through `tattlectl`:
 
   ```bash
-  node projects/tattle/pi/src/cli.ts state    <ledger.jsonl>             # {schema, kind, ledger, cursor, bad_lines, counts, items}
-  node projects/tattle/pi/src/cli.ts events   <ledger.jsonl> [--since N] # {schema, kind, ledger, cursor, bad_lines, events}
-  node projects/tattle/pi/src/cli.ts snapshot <ledger.jsonl>             # all of it, from one read of the file
+  tattlectl state    <ledger>             # {schema, kind, ledger, cursor, bad_lines, counts, items}
+  tattlectl events   <ledger> [--since N] # {schema, kind, ledger, cursor, bad_lines, events}
+  tattlectl snapshot <ledger>             # all of it, from one read of the file
   ```
 
   This needs Node ≥ 24.2. `cursor` works the same as in `ledger_read`, so a view

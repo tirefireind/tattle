@@ -85,7 +85,7 @@ export interface Discovery extends Stamp {
 }
 
 /**
- * The derived state of one item: what `derive` returns and `tattle state` prints.
+ * The derived state of one item: what `derive` returns and `tattlectl state` prints.
  * Same stability rule as the line format: additive within SCHEMA_VERSION.
  */
 export interface ItemState {
@@ -521,6 +521,82 @@ export function formatCounts(items: Iterable<ItemState>): string {
 	for (const it of items) n.set(it.status, (n.get(it.status) ?? 0) + 1);
 	const parts = STATUSES.filter((s) => n.get(s)).map((s) => `${s}=${n.get(s)}`);
 	return parts.length ? parts.join(" ") : "no items";
+}
+
+/** What `ledger_read` (and `tattlectl items|log|show`) is asked for. */
+export interface ReadParams {
+	view?: "events" | "items";
+	/** Show only this item, in full. */
+	item?: string;
+	lane?: string;
+	status?: string;
+	by?: string;
+	/** Cursor: only events after this line. */
+	since?: number;
+	limit?: number;
+}
+
+/**
+ * The terse read view agents get from `ledger_read` and people get from
+ * `tattlectl`: one header line (`<name> cursor=N <counts>`), then one line per
+ * event or item. Returns the cursor to read from next.
+ */
+export function readView(name: string, ledger: Ledger, params: ReadParams): { text: string; cursor: number } {
+	const states = derive(ledger.events);
+	const view = params.view === "items" ? "items" : "events";
+	const only = params.item;
+	const keep = (id: string | undefined) => {
+		if (only !== undefined && id !== only) return false;
+		if (params.lane === undefined && params.status === undefined) return true;
+		const st = id ? states.get(id) : undefined;
+		if (params.lane !== undefined && st?.lane !== params.lane) return false;
+		if (params.status !== undefined && st?.status !== params.status) return false;
+		return true;
+	};
+	const head = (cursor: number) =>
+		`${name} cursor=${cursor} ${formatCounts(states.values())}${ledger.bad ? ` bad_lines=${ledger.bad}` : ""}`;
+	const body: string[] = [];
+	const full = only !== undefined;
+	if (full) {
+		const st = states.get(only);
+		body.push(st ? formatItem(st, true) : `${only} unknown`);
+	}
+	if (view === "items") {
+		const limit = params.limit ?? 50;
+		const rank = (st: ItemState) => STATUSES.indexOf(st.status);
+		const rows = full
+			? []
+			: [...states.values()]
+					.filter((st) => keep(st.id))
+					// integrated items are history: listed only when asked for
+					.filter((st) => st.status !== "integrated" || params.status === "integrated")
+					.sort((a, b) => rank(a) - rank(b) || a.firstSeq - b.firstSeq);
+		for (const st of rows.slice(0, limit)) body.push(formatItem(st));
+		if (rows.length > limit) body.push(`… ${rows.length - limit} more (narrow with lane/status)`);
+		return { text: [head(ledger.lines), ...body].join("\n"), cursor: ledger.lines };
+	}
+	const limit = params.limit ?? 20;
+	const since = params.since;
+	const evs = (since === undefined ? ledger.events : ledger.since(since)).filter(
+		(e) => keep(e.item) && (params.by === undefined || e.by === params.by),
+	);
+	const over = Math.max(0, evs.length - limit);
+	let cursor = ledger.lines;
+	if (since === undefined) {
+		// no cursor: the tail
+		if (over) body.push(`… ${over} earlier`);
+		for (const e of evs.slice(over)) body.push(formatEvent(e, full ? 4000 : 160));
+	} else {
+		// a cursor: oldest unread first, and never skip past what was not shown
+		const shown = evs.slice(0, limit);
+		for (const e of shown) body.push(formatEvent(e, full ? 4000 : 160));
+		if (over) {
+			cursor = shown[shown.length - 1].seq;
+			body.push(`… ${over} more; read again with since=${cursor}`);
+		}
+	}
+	if (!evs.length) body.push("(no events)");
+	return { text: [head(cursor), ...body].join("\n"), cursor };
 }
 
 // ---------------------------------------------------------------------------

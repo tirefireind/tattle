@@ -15,13 +15,13 @@ import {
 	appendEvent,
 	derive,
 	EVENTS,
-	formatCounts,
 	formatEvent,
 	formatItem,
 	type ItemState,
 	Ledger,
 	type LedgerEvent,
 	oneLine,
+	readView,
 	SCHEMA_VERSION,
 	STATUSES,
 } from "./ledger.ts";
@@ -409,61 +409,16 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 			const cfg = config();
 			checkDir(cfg);
 			const { name, ledger } = open(cfg, params.ledger);
-			const states = derive(ledger.events);
-			const view = params.view === "items" ? "items" : "events";
-			const only = params.item === undefined ? undefined : item(params.item);
-			const keep = (id: string | undefined) => {
-				if (only !== undefined && id !== only) return false;
-				if (params.lane === undefined && params.status === undefined) return true;
-				const st = id ? states.get(id) : undefined;
-				if (params.lane !== undefined && st?.lane !== params.lane) return false;
-				if (params.status !== undefined && st?.status !== params.status) return false;
-				return true;
-			};
-			const head = (cursor: number) =>
-				`${name} cursor=${cursor} ${formatCounts(states.values())}${ledger.bad ? ` bad_lines=${ledger.bad}` : ""}`;
-			const body: string[] = [];
-			const full = only !== undefined;
-			if (full) {
-				const st = states.get(only);
-				body.push(st ? formatItem(st, true) : `${only} unknown`);
-			}
-			if (view === "items") {
-				const limit = typeof params.limit === "number" ? params.limit : 50;
-				const rank = (st: ItemState) => STATUSES.indexOf(st.status);
-				const rows = full
-					? []
-					: [...states.values()]
-							.filter((st) => keep(st.id))
-							// integrated items are history: listed only when asked for
-							.filter((st) => st.status !== "integrated" || params.status === "integrated")
-							.sort((a, b) => rank(a) - rank(b) || a.firstSeq - b.firstSeq);
-				for (const st of rows.slice(0, limit)) body.push(formatItem(st));
-				if (rows.length > limit) body.push(`… ${rows.length - limit} more (narrow with lane/status)`);
-				return text([head(ledger.lines), ...body].join("\n"), { ledger: name, cursor: ledger.lines });
-			}
-			const limit = typeof params.limit === "number" ? params.limit : 20;
-			const since = typeof params.since === "number" ? params.since : undefined;
-			const evs = (since === undefined ? ledger.events : ledger.since(since)).filter(
-				(e) => keep(e.item) && (params.by === undefined || e.by === params.by),
-			);
-			const over = Math.max(0, evs.length - limit);
-			let cursor = ledger.lines;
-			if (since === undefined) {
-				// no cursor: the tail
-				if (over) body.push(`… ${over} earlier`);
-				for (const e of evs.slice(over)) body.push(formatEvent(e, full ? 4000 : 160));
-			} else {
-				// a cursor: oldest unread first, and never skip past what was not shown
-				const shown = evs.slice(0, limit);
-				for (const e of shown) body.push(formatEvent(e, full ? 4000 : 160));
-				if (over) {
-					cursor = shown[shown.length - 1].seq;
-					body.push(`… ${over} more; read again with since=${cursor}`);
-				}
-			}
-			if (!evs.length) body.push("(no events)");
-			return text([head(cursor), ...body].join("\n"), { ledger: name, cursor });
+			const read = readView(name, ledger, {
+				view: params.view === "items" ? "items" : "events",
+				item: params.item === undefined ? undefined : item(params.item),
+				lane: params.lane,
+				status: params.status,
+				by: params.by,
+				since: typeof params.since === "number" ? params.since : undefined,
+				limit: typeof params.limit === "number" ? params.limit : undefined,
+			});
+			return text(read.text, { ledger: name, cursor: read.cursor });
 		},
 	});
 
