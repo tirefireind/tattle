@@ -87,9 +87,11 @@ export function notARow(rows: Rows, label: string, field: string, of?: string): 
 // The burn-down
 // ---------------------------------------------------------------------------
 
-/** Where a row was closed: the line, and the item it was closed under. */
+/** Where a row was closed: the line, its stamp, and the item it was closed under. */
 export interface Closure {
 	seq: number;
+	/** The closing line's `ts`, as written. */
+	ts: string;
 	item: string;
 }
 
@@ -116,7 +118,9 @@ export interface RowState {
 }
 
 /** A `closes` or `rows` entry naming no declared row. */
-export interface Stray extends Closure {
+export interface Stray {
+	seq: number;
+	item: string;
 	field: "closes" | "rows";
 	label: string;
 }
@@ -163,8 +167,10 @@ export function deriveAcceptance(rows: Rows, items: Iterable<ItemState>, events:
 					strays.push({ seq: at.seq, item: it.id, field: "closes", label });
 					continue;
 				}
-				earliest(reported, label, { seq: at.seq, item: it.id });
-				if (it.status === "integrated" && it.integrated) earliest(landed, label, { seq: it.integrated.seq, item: it.id });
+				earliest(reported, label, { seq: at.seq, ts: at.ts, item: it.id });
+				if (it.status === "integrated" && it.integrated) {
+					earliest(landed, label, { seq: it.integrated.seq, ts: it.integrated.ts, item: it.id });
+				}
 			}
 		}
 		let mapped = false;
@@ -204,11 +210,68 @@ export function deriveAcceptance(rows: Rows, items: Iterable<ItemState>, events:
 	};
 }
 
-/** `rows_open=58/59 unlanded=59 unmapped=12` for the read view's header. */
-export function formatAcceptance(a: Acceptance): string {
+// ---------------------------------------------------------------------------
+// Pace: rows closed per hour, and the stall alarm
+// ---------------------------------------------------------------------------
+
+/** Minutes without a row closing (while rows are open) before a ledger counts as stalled. */
+export const DEFAULT_ROW_STALL_MINUTES = 120;
+
+export interface Pace {
+	/** When the latest baseline-open row was first closed (its `reported` stamp); undefined if none has been. */
+	lastClose?: Date;
+	closed1h: number;
+	closed6h: number;
+	/** Minutes since the last row closed (or since the ledger's first event, if none has), when that is past the threshold and rows are still open. */
+	stalled?: number;
+}
+
+const tsOf = (ts: string | undefined): number => (ts ? Date.parse(ts) : Number.NaN);
+
+/**
+ * How fast rows are closing. A row's closure time is its first closing line
+ * (`reported`, the same rule as `rows_open`); stamps that do not parse are
+ * left out. Activity does not count: a ledger full of checkpoints and
+ * discoveries that closes no row is stalled.
+ */
+export function pace(a: Acceptance, events: LedgerEvent[], now: Date, stallMinutes = DEFAULT_ROW_STALL_MINUTES): Pace {
+	const t = now.getTime();
+	const closes = a.rows.filter((r) => r.open && r.reported).map((r) => tsOf(r.reported?.ts)).filter((x) => !Number.isNaN(x));
+	const last = closes.length ? Math.max(...closes) : undefined;
+	const within = (ms: number) => closes.filter((x) => x <= t && t - x <= ms).length;
+	const out: Pace = { closed1h: within(3_600_000), closed6h: within(6 * 3_600_000) };
+	if (last !== undefined) out.lastClose = new Date(last);
+	const since = last ?? events.map((e) => tsOf(e.ts)).find((x) => !Number.isNaN(x));
+	if (a.open > 0 && since !== undefined) {
+		const minutes = Math.floor((t - since) / 60_000);
+		if (minutes >= stallMinutes) out.stalled = minutes;
+	}
+	return out;
+}
+
+/** `95m`, `4h08m`, `3d04h`. */
+export function shortAgo(ms: number): string {
+	const m = Math.max(0, Math.floor(ms / 60_000));
+	if (m < 100) return `${m}m`;
+	const h = Math.floor(m / 60);
+	if (h < 48) return `${h}h${String(m % 60).padStart(2, "0")}m`;
+	return `${Math.floor(h / 24)}d${String(h % 24).padStart(2, "0")}h`;
+}
+
+/**
+ * `rows_open=58/59 unlanded=59 unmapped=12` for the read view's header; given
+ * a pace, then `last_row_close=4h08m rows_closed_1h=0` and, when stalled,
+ * `ROW-STALL 248m`.
+ */
+export function formatAcceptance(a: Acceptance, p?: { pace: Pace; now: Date }): string {
 	const parts = [`rows_open=${a.open}/${a.baseline}`];
 	if (a.unlanded !== a.open) parts.push(`unlanded=${a.unlanded}`);
 	if (a.unmapped.length) parts.push(`unmapped=${a.unmapped.length}`);
 	if (a.strays.length) parts.push(`strays=${a.strays.length}`);
+	if (p) {
+		const last = p.pace.lastClose ? shortAgo(p.now.getTime() - p.pace.lastClose.getTime()) : "never";
+		parts.push(`last_row_close=${last}`, `rows_closed_1h=${p.pace.closed1h}`);
+		if (p.pace.stalled !== undefined) parts.push(`ROW-STALL ${p.pace.stalled}m`);
+	}
 	return parts.join(" ");
 }

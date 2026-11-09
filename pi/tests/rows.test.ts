@@ -6,7 +6,8 @@ import { test } from "node:test";
 import { run } from "../../ctl/tattlectl.ts";
 import { tattle } from "../src/extension.ts";
 import { derive, Ledger, normalize, readView } from "../src/ledger.ts";
-import { deriveAcceptance, formatAcceptance, loadRows, parseRows, rowsPathFor } from "../src/rows.ts";
+import { parseConfig } from "../src/config.ts";
+import { deriveAcceptance, formatAcceptance, loadRows, pace, parseRows, rowsPathFor, shortAgo } from "../src/rows.ts";
 import { lineViolations, stateViolations } from "../src/schema.ts";
 import { fakePi, setup } from "./helpers.ts";
 
@@ -28,17 +29,15 @@ function declared() {
 	return env;
 }
 
-async function session(configPath: string, name: string) {
+/** One clock for every session in a test, so their stamps are ordered. */
+let clock = 0;
+const tick = () => new Date(Date.UTC(2026, 10, 8, 8, 0, clock++));
+
+async function session(configPath: string, name: string, now: () => Date = tick) {
 	const f = fakePi(name);
-	let t = 0;
-	tattle(f.pi, {
-		configPath,
-		env: {},
-		now: () => new Date(Date.UTC(2026, 10, 8, 8, 0, t++)),
-		head: () => "0123456789abcdef0123456789abcdef01234567",
-	});
+	const api = tattle(f.pi, { configPath, env: {}, now, head: () => "0123456789abcdef0123456789abcdef01234567" });
 	await f.fire("session_start", {});
-	return f;
+	return { ...f, api };
 }
 
 test("a declaration is the rows file shape; OPEN in any case is open", () => {
@@ -92,7 +91,10 @@ test("with rows declared, closes and rows name declared rows or are refused", as
 	await w.call("ledger_checkpoint", { item: "consumer-a", sha: "abcdef0", evidence: "e", receipt: "r", closes: ["//game:test_a"] });
 	assert.deepEqual(lines(ledger).at(-1).closes, ["//game:test_a"]);
 	for (const l of lines(ledger)) assert.deepEqual(lineViolations(l), [], JSON.stringify(l));
-	assert.match(await d.call("ledger_read", { view: "items" }), /^work cursor=6 claimed=2 rows_open=2\/3 unlanded=3 unmapped=1\n/);
+	assert.match(
+		await d.call("ledger_read", { view: "items" }),
+		/^work cursor=6 claimed=2 rows_open=2\/3 unlanded=3 unmapped=1 last_row_close=0m rows_closed_1h=1\n/,
+	);
 });
 
 test("without a declaration closes takes any label, Bazel ones included, and rows are refused", async () => {
@@ -140,8 +142,8 @@ test("the burn-down counts only declared rows: reported, landed, strays, unmappe
 		family: "renderer",
 		open: true,
 		state: "landed",
-		reported: { seq: 5, item: "ca" },
-		landed: { seq: 7, item: "ca" },
+		reported: { seq: 5, ts: "2026-11-08T08:00:00Z", item: "ca" },
+		landed: { seq: 7, ts: "2026-11-08T08:00:00Z", item: "ca" },
 		items: ["ca"],
 	});
 	assert.equal(by.get("//game:test_b")?.state, "reported");
@@ -182,14 +184,15 @@ test("tattlectl: the burn-down in state documents, `rows`, and `check` flagging 
 	assert.equal(JSON.parse(run(["events", ledger]).out).acceptance, undefined, "events documents carry none");
 	assert.equal(JSON.parse(run(["state", setup().ledger]).out).acceptance, undefined, "nor does a ledger with no rows");
 
-	assert.deepEqual(run(["rows", ledger]).out.split("\n"), [
-		"work cursor=4 rows_open=2/3 unmapped=1 strays=1 total=4",
+	const soon = { now: () => new Date("2026-11-08T08:30:00Z") };
+	assert.deepEqual(run(["rows", ledger], soon).out.split("\n"), [
+		"work cursor=4 rows_open=2/3 unmapped=1 strays=1 last_row_close=29m rows_closed_1h=1 total=4",
 		"//game:test_b open",
 		"//game:test_c open",
 		'! #3 p closes "p" is not a row',
 		"! unmapped: p",
 	]);
-	assert.match(run(["rows", ledger, "--all"]).out, /\n\/\/game:test_a landed #4@ca items=ca:integrated\n/);
+	assert.match(run(["rows", ledger, "--all"], soon).out, /\n\/\/game:test_a landed #4@ca items=ca:integrated\n/);
 
 	const later = { now: () => new Date("2026-11-09T00:00:00Z") };
 	assert.deepEqual(run(["check", ledger], later), {
@@ -220,4 +223,84 @@ test("the read view's header carries the count when given rows", () => {
 	const rows = loadRows(rowsPathFor(ledger));
 	assert.equal(readView("work", new Ledger(ledger).refresh(), { view: "items" }, rows).text.split("\n")[0], "work cursor=1 ready=1 rows_open=3/3 unmapped=1");
 	assert.equal(readView("work", new Ledger(ledger).refresh(), { view: "items" }).text.split("\n")[0], "work cursor=1 ready=1");
+});
+
+// ---------------------------------------------------------------------------
+// The stall alarm: rows closed per hour, not activity
+// ---------------------------------------------------------------------------
+
+/** Rows close at 08:10 and 08:40; from then on only checkpoints and discoveries, until 11:00. */
+function busyButStalled() {
+	let n = 0;
+	const at = (hhmm: string, event: string, item: string, extra: Record<string, unknown> = {}) =>
+		normalize(++n, { v: 1, ts: `2026-11-08T${hhmm}:00Z`, by: "w", event, item, ...extra });
+	const events = [
+		at("08:00", "queued", "ca", { done: "d", rows: ["//game:test_a"] }),
+		at("08:00", "queued", "cb", { done: "d", rows: ["//game:test_b"] }),
+		at("08:10", "checkpoint", "ca", { sha: "1234567", closes: ["//game:test_a"] }),
+		at("08:40", "checkpoint", "cb", { sha: "1234567", closes: ["//game:test_b"] }),
+		at("09:00", "integrated", "ca", { sha: "1234567", closes: ["//game:test_a"] }), // closed already: not a new close
+	];
+	for (let m = 0; m < 24; m++) {
+		const hhmm = `${String(9 + Math.floor((m * 5) / 60)).padStart(2, "0")}:${String((m * 5) % 60).padStart(2, "0")}`;
+		events.push(at(hhmm, m % 2 ? "discovered" : "checkpoint", "cb", m % 2 ? { note: "more" } : { sha: "1234567" }));
+	}
+	return { rows: parseRows(JSON.stringify(DECL), "/l/work.rows.json"), events };
+}
+
+test("pace: last close and rows closed per hour; busy without closing rows is a stall", () => {
+	const { rows, events } = busyButStalled();
+	const acc = deriveAcceptance(rows, derive(events).values(), events);
+	const p = (hhmm: string, stall = 120) => pace(acc, events, new Date(`2026-11-08T${hhmm}:00Z`), stall);
+	assert.deepEqual(p("09:00"), { lastClose: new Date("2026-11-08T08:40:00Z"), closed1h: 2, closed6h: 2 });
+	assert.deepEqual(p("09:30"), { lastClose: new Date("2026-11-08T08:40:00Z"), closed1h: 1, closed6h: 2 });
+	assert.equal(p("10:39").stalled, undefined, "119 minutes: not yet");
+	assert.equal(p("10:40").stalled, 120);
+	assert.equal(p("11:00").stalled, 140, "24 checkpoints and discoveries since do not count");
+	assert.equal(p("11:00", 180).stalled, undefined, "the threshold is configurable");
+	const now = new Date("2026-11-08T11:00:00Z");
+	assert.equal(
+		formatAcceptance(acc, { pace: p("11:00"), now }),
+		"rows_open=1/3 unlanded=2 last_row_close=2h20m rows_closed_1h=0 ROW-STALL 140m",
+	);
+	// nothing ever closed: stalled since the ledger's first stamp
+	const quiet = events.filter((e) => !e.closes);
+	const none = deriveAcceptance(rows, derive(quiet).values(), quiet);
+	assert.equal(formatAcceptance(none, { pace: pace(none, quiet, now), now }), "rows_open=3/3 last_row_close=never rows_closed_1h=0 ROW-STALL 180m");
+	// every row closed: nothing left to stall on
+	const all = parseRows(JSON.stringify({ rows: DECL.rows.slice(0, 2) }), "f");
+	assert.equal(pace(deriveAcceptance(all, derive(events).values(), events), events, now).stalled, undefined);
+	assert.deepEqual([shortAgo(95 * 60_000), shortAgo(248 * 60_000), shortAgo(76 * 3_600_000)], ["95m", "4h08m", "3d04h"]);
+});
+
+test("ROW-STALL reaches the broker: in ledger_read's header and on every wake", async () => {
+	const { configPath } = declared();
+	writeFileSync(configPath, JSON.stringify({ ...JSON.parse(readFileSync(configPath, "utf8")), brokers: { director: ["work"] }, pollMs: 60_000, rowStallMinutes: 60 }));
+	let t = Date.parse("2026-11-08T08:00:00Z");
+	const now = () => new Date(t);
+	const d = await session(configPath, "director", now);
+	const w = await session(configPath, "worker", now);
+	await d.call("ledger_queue", { item: "ca", done: "d", rows: ["//game:test_a"] });
+	await w.call("ledger_claim", { item: "ca" });
+	await w.call("ledger_checkpoint", { item: "ca", sha: "1234567", evidence: "e", receipt: "r", closes: ["//game:test_a"] });
+	d.api.tick(); // first look: cursor primed
+	t += 30 * 60_000;
+	assert.equal(
+		(await d.call("ledger_read", {})).split("\n")[0],
+		"work cursor=3 claimed=1 rows_open=2/3 unlanded=3 last_row_close=30m rows_closed_1h=1",
+	);
+	t += 45 * 60_000; // 75 minutes since the close, past rowStallMinutes=60, and the worker keeps going
+	await w.call("ledger_discover", { item: "ca", note: "busy" });
+	d.api.tick();
+	assert.equal(d.sent.at(-1)?.text.split("\n")[0], "tattle: work +1 cursor=4 ROW-STALL 75m");
+	assert.equal(
+		(await d.call("ledger_read", {})).split("\n")[0],
+		"work cursor=4 claimed=1 rows_open=2/3 unlanded=3 last_row_close=75m rows_closed_1h=0 ROW-STALL 75m",
+	);
+});
+
+test("rowStallMinutes in tattle.json", () => {
+	assert.equal(parseConfig(JSON.stringify({ dir: "/l" })).ok && (parseConfig(JSON.stringify({ dir: "/l" })) as any).config.rowStallMinutes, 120);
+	assert.equal((parseConfig(JSON.stringify({ dir: "/l", rowStallMinutes: 30 })) as any).config.rowStallMinutes, 30);
+	assert.match((parseConfig(JSON.stringify({ dir: "/l", rowStallMinutes: 0 })) as any).error, /rowStallMinutes/);
 });

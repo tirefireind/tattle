@@ -4,7 +4,7 @@
 // Pure Node, no pi imports, so the protocol can be tested (and reused) without a
 // running agent.
 import { closeSync, constants, fstatSync, openSync, readSync, statSync, writeSync } from "node:fs";
-import { deriveAcceptance, formatAcceptance, type Rows } from "./rows.ts";
+import { deriveAcceptance, formatAcceptance, pace, type Rows } from "./rows.ts";
 
 /** Events this protocol writes. Anything else in a ledger is read and shown, never derived from. */
 export const ORCHESTRATOR_EVENTS = ["queued", "integrated"] as const;
@@ -558,7 +558,8 @@ export interface ReadParams {
 /**
  * The terse read view agents get from `ledger_read` and people get from
  * `tattlectl`: one header line (`<name> cursor=N <counts>`, plus
- * `rows_open=N/M …` when the ledger declares acceptance rows), then one line per
+ * `rows_open=N/M … last_row_close=… rows_closed_1h=N [ROW-STALL Nm]` when the
+ * ledger declares acceptance rows), then one line per
  * event or item. Returns the cursor to read from next.
  */
 export function readView(
@@ -566,9 +567,16 @@ export function readView(
 	ledger: Ledger,
 	params: ReadParams,
 	rows?: Rows,
+	/** With rows: the clock and stall threshold for `last_row_close=… rows_closed_1h=… [ROW-STALL Nm]`. */
+	clock?: { now: Date; stallMinutes: number },
 ): { text: string; cursor: number } {
 	const states = derive(ledger.events);
-	const acc = rows ? ` ${formatAcceptance(deriveAcceptance(rows, states.values(), ledger.events))}` : "";
+	let acc = "";
+	if (rows) {
+		const a = deriveAcceptance(rows, states.values(), ledger.events);
+		const p = clock ? { pace: pace(a, ledger.events, clock.now, clock.stallMinutes), now: clock.now } : undefined;
+		acc = ` ${formatAcceptance(a, p)}`;
+	}
 	const view = params.view === "items" ? "items" : "events";
 	const only = params.item;
 	const keep = (id: string | undefined) => {

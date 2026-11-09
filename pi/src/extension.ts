@@ -26,7 +26,7 @@ import {
 	SCHEMA_VERSION,
 	STATUSES,
 } from "./ledger.ts";
-import { LABEL, loadRows, notARow, type Rows, rowsPathFor } from "./rows.ts";
+import { deriveAcceptance, LABEL, loadRows, notARow, pace, type Rows, rowsPathFor } from "./rows.ts";
 
 export interface Options {
 	configPath: string;
@@ -447,7 +447,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 		name: "ledger_read",
 		label: "Ledger: read",
 		description:
-			"Read a ledger. view=events (default): events after cursor `since` (else the last `limit`). view=items: derived item states. Filter by item, lane, status. The header has the cursor to pass as `since` next time, and `rows_open=N/M` (acceptance rows still open of those open at baseline) when the ledger declares rows.",
+			"Read a ledger. view=events (default): events after cursor `since` (else the last `limit`). view=items: derived item states. Filter by item, lane, status. The header has the cursor to pass as `since` next time and, when the ledger declares rows, `rows_open=N/M` (acceptance rows still open of those open at baseline), `last_row_close`, `rows_closed_1h`, and `ROW-STALL Nm` when no row has closed for too long: activity is not progress.",
 		promptSnippet: "Read ledger events since a cursor, or derived item states",
 		promptGuidelines: [
 			"Use the ledger_* tools, never bash, to read or append ledger files; ledger_read with `since` set to the last cursor returns only what is new.",
@@ -485,7 +485,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 				by: params.by,
 				since: typeof params.since === "number" ? params.since : undefined,
 				limit: typeof params.limit === "number" ? params.limit : undefined,
-			}, rows);
+			}, rows, { now: now(), stallMinutes: cfg.rowStallMinutes });
 			return text(warn + read.text, { ledger: name, cursor: read.cursor });
 		},
 	});
@@ -554,11 +554,19 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 			if (!fresh.length) continue;
 			moved.push({ path: ledger.path, seq: ledger.lines });
 			const states = derive(ledger.events);
+			let stall = "";
+			try {
+				const rows = loadRows(rowsPathFor(ledger.path));
+				const p = rows ? pace(deriveAcceptance(rows, states.values(), ledger.events), ledger.events, now(), cfg.rowStallMinutes) : undefined;
+				if (p?.stalled !== undefined) stall = ` ROW-STALL ${p.stalled}m`;
+			} catch {
+				// a malformed declaration is reported by ledger_read; a wake still goes out
+			}
 			const touched = [...new Set(fresh.map((e) => e.item).filter((i): i is string => !!i))].slice(0, MAX_WAKE);
 			const over = fresh.length - MAX_WAKE;
 			blocks.push(
 				[
-					`tattle: ${opened.name} +${fresh.length} cursor=${ledger.lines}`,
+					`tattle: ${opened.name} +${fresh.length} cursor=${ledger.lines}${stall}`,
 					...(over > 0 ? [`… ${over} earlier; ledger_read ledger=${opened.name} since=${prev}`] : []),
 					...fresh.slice(Math.max(0, over)).map((e) => formatEvent(e)),
 					...touched.map((i) => states.get(i)).filter((st): st is ItemState => !!st).map((st) => `= ${formatItem(st)}`),

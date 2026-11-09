@@ -171,10 +171,11 @@
     },
     "closure": {
       "type": "object",
-      "required": ["seq", "item"],
+      "required": ["seq", "ts", "item"],
       "additionalProperties": false,
       "properties": {
         "seq": { "$ref": "#/$defs/seq", "description": "The checkpoint or integration line" },
+        "ts": { "type": "string", "description": "That line's ts, as written: when the row closed" },
         "item": { "type": "string", "description": "The item it was closed under" }
       }
     },

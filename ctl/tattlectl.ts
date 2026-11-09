@@ -22,7 +22,16 @@ import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type Config, ledgerPath, loadConfig } from "../pi/src/config.ts";
 import { derive, formatCounts, Ledger, normalize, parseLine, readView, SCHEMA_VERSION, STATUSES } from "../pi/src/ledger.ts";
-import { deriveAcceptance, formatAcceptance, loadRows, notARow, type Rows, rowsPathFor } from "../pi/src/rows.ts";
+import {
+	DEFAULT_ROW_STALL_MINUTES,
+	deriveAcceptance,
+	formatAcceptance,
+	loadRows,
+	notARow,
+	pace,
+	type Rows,
+	rowsPathFor,
+} from "../pi/src/rows.ts";
 import { lineViolations } from "../pi/src/schema.ts";
 
 export const USAGE = `usage: tattlectl [--config FILE] [--dir DIR] [--rows FILE] COMMAND
@@ -81,7 +90,7 @@ function config(values: { config?: string; dir?: string }, vars: Record<string, 
 	const loaded = loadConfig(values.config ?? join(agentDir, "tattle.json"));
 	if (loaded.ok) return values.dir ? { ...loaded.config, dir: values.dir } : loaded.config;
 	if (values.dir && (loaded.missing || values.config === undefined)) {
-		return { dir: values.dir, brokers: {}, wake: [], pollMs: 0 };
+		return { dir: values.dir, brokers: {}, wake: [], pollMs: 0, rowStallMinutes: DEFAULT_ROW_STALL_MINUTES };
 	}
 	throw new UsageError(`${loaded.error} (pass --dir, or a ledger path)`);
 }
@@ -182,6 +191,16 @@ export function run(argv: string[], env: Env = {}): Out {
 	if (a.values.help || !cmd) return { code: a.values.help ? 0 : 2, out: USAGE };
 	let cached: Config | undefined;
 	const cfg = () => (cached ??= config(a.values, vars));
+	/** The clock and threshold the header's pace and ROW-STALL use: tattle.json's, if there is one. */
+	const clock = () => {
+		let stallMinutes = DEFAULT_ROW_STALL_MINUTES;
+		try {
+			stallMinutes = cfg().rowStallMinutes;
+		} catch {
+			// a ledger named by path needs no config
+		}
+		return { now: now(), stallMinutes };
+	};
 	try {
 		switch (cmd) {
 			case "ls": {
@@ -197,7 +216,11 @@ export function run(argv: string[], env: Env = {}): Out {
 					let acc = "";
 					try {
 						const rows = loadRows(rowsPathFor(l.path));
-						if (rows) acc = ` ${formatAcceptance(deriveAcceptance(rows, states.values(), l.events))}`;
+						if (rows) {
+							const ac = deriveAcceptance(rows, states.values(), l.events);
+							const c = clock();
+							acc = ` ${formatAcceptance(ac, { pace: pace(ac, l.events, c.now, c.stallMinutes), now: c.now })}`;
+						}
 					} catch (e) {
 						acc = ` rows_error=${JSON.stringify((e as Error).message)}`;
 					}
@@ -216,7 +239,7 @@ export function run(argv: string[], env: Env = {}): Out {
 					by: a.values.by,
 					since: a.since,
 					limit: a.limit,
-				}, rowsFor(path, a.values.rows));
+				}, rowsFor(path, a.values.rows), clock());
 				return { code: 0, out: view.text };
 			}
 			case "show": {
@@ -227,6 +250,7 @@ export function run(argv: string[], env: Env = {}): Out {
 					new Ledger(path).refresh(),
 					{ view: "events", item: rest[0], limit: a.limit ?? 1000 },
 					rowsFor(path, a.values.rows),
+					clock(),
 				);
 				return { code: 0, out: view.text };
 			}
@@ -242,7 +266,8 @@ export function run(argv: string[], env: Env = {}): Out {
 				const l = new Ledger(path).refresh();
 				const states = derive(l.events);
 				const acc = deriveAcceptance(rows, states.values(), l.events);
-				const out = [`${name} cursor=${l.lines} ${formatAcceptance(acc)} total=${acc.total}`];
+				const c = clock();
+				const out = [`${name} cursor=${l.lines} ${formatAcceptance(acc, { pace: pace(acc, l.events, c.now, c.stallMinutes), now: c.now })} total=${acc.total}`];
 				for (const r of acc.rows) {
 					if (!a.values.all && (!r.open || r.state === "landed")) continue;
 					const at = r.landed ?? r.reported;

@@ -6,14 +6,19 @@
 //     "default": "pr1089",
 //     "brokers": { "pr1089-director": ["pr1089"] },
 //     "wake": ["checkpoint", "blocked", "discovered", "released"],
-//     "pollMs": 5000
+//     "pollMs": 5000,
+//     "rowStallMinutes": 120
 //   }
+//
+// `rowStallMinutes`: on a ledger with acceptance rows, how long no row may close
+// (while rows are open) before reads and wakes say `ROW-STALL`.
 //
 // The model never supplies a path. It names a ledger, the name is checked against
 // LEDGER_NAME, and the file is always `<dir>/<name>.jsonl`.
 import { readFileSync } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 import { EVENTS } from "./ledger.ts";
+import { DEFAULT_ROW_STALL_MINUTES } from "./rows.ts";
 
 export interface Config {
 	dir: string;
@@ -21,6 +26,7 @@ export interface Config {
 	brokers: Record<string, string[]>;
 	wake: string[];
 	pollMs: number;
+	rowStallMinutes: number;
 }
 
 export const DEFAULT_WAKE = ["checkpoint", "blocked", "discovered", "released"];
@@ -42,7 +48,7 @@ export function parseConfig(text: string, source = "tattle.json"): Loaded {
 	const fail = (msg: string): Loaded => ({ ok: false, missing: false, error: `${source}: ${msg}` });
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail("expected an object");
 	const r = raw as Record<string, unknown>;
-	const known = new Set(["dir", "default", "brokers", "wake", "pollMs", "$comment"]);
+	const known = new Set(["dir", "default", "brokers", "wake", "pollMs", "rowStallMinutes", "$comment"]);
 	const unknown = Object.keys(r).filter((k) => !known.has(k));
 	if (unknown.length) return fail(`unknown key(s) ${unknown.join(", ")}`);
 
@@ -85,7 +91,15 @@ export function parseConfig(text: string, source = "tattle.json"): Loaded {
 		pollMs = Math.floor(r.pollMs);
 	}
 
-	return { ok: true, config: { dir, default: def, brokers, wake, pollMs } };
+	let rowStallMinutes = DEFAULT_ROW_STALL_MINUTES;
+	if (r.rowStallMinutes !== undefined) {
+		if (typeof r.rowStallMinutes !== "number" || !Number.isInteger(r.rowStallMinutes) || r.rowStallMinutes < 1) {
+			return fail('"rowStallMinutes" must be a whole number of minutes >= 1');
+		}
+		rowStallMinutes = r.rowStallMinutes;
+	}
+
+	return { ok: true, config: { dir, default: def, brokers, wake, pollMs, rowStallMinutes } };
 }
 
 export function loadConfig(path: string): Loaded {
