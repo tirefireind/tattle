@@ -28,6 +28,8 @@
       "enum": [
         "queued",
         "integrated",
+        "discarded",
+        "unblocked",
         "claimed",
         "checkpoint",
         "discovered",
@@ -40,6 +42,8 @@
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+#-]{0,127}$",
       "description": "Item id"
     },
+    "command_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Firestorm command provenance for idempotent writes" },
+    "payload_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Hash of the Firestorm command intent" },
     "lane": {
       "type": "string",
       "description": "queued: workstream"
@@ -117,6 +121,11 @@
     "note": {
       "type": "string",
       "description": "one line"
+    },
+    "superseded_by": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+#-]{0,127}$",
+      "description": "discarded: the item that absorbed or replaced it"
     }
   },
   "allOf": [
@@ -190,6 +199,20 @@
         "required": [
           "blocker",
           "awaits"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
+            "enum": ["discarded", "unblocked"]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "note"
         ]
       }
     }

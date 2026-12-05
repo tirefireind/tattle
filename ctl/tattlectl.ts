@@ -1,5 +1,5 @@
-// tattlectl: tattle for people and scripts. Read-only; agents write through the
-// pi tools.
+// tattlectl: tattle for people and scripts. Read-only but for `discard`, the
+// owner's way to prune work; agents write through the pi tools.
 //
 //   tattlectl ls                                  every ledger in the dir, one line each
 //   tattlectl items [LEDGER] [--lane L] [--status S] [--limit N]
@@ -7,6 +7,9 @@
 //   tattlectl log [LEDGER] [--since N] [--item I] [--by W] [--limit N] [-f]
 //   tattlectl check [LEDGER]                      lint the lines (exit 1 on problems)
 //   tattlectl rows [LEDGER] [--all]               the acceptance burn-down, one row per line
+//   tattlectl rows [LEDGER] --add L,L [--family F] | --close L,L    keep a hand-made burndown list
+//   tattlectl discard ITEM[,ITEM…] [LEDGER] --reason R [--superseded-by I] [--by W]
+//                                                 drop obsolete or absorbed work (as W, default director)
 //   tattlectl state|events|snapshot LEDGER [--since N]
 //                                                 JSON, as specified by ../schema/state.v1.schema.json
 //
@@ -20,16 +23,31 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
-import { type Config, ledgerPath, loadConfig } from "../pi/src/config.ts";
-import { derive, formatCounts, Ledger, normalize, parseLine, readView, SCHEMA_VERSION, STATUSES } from "../pi/src/ledger.ts";
+import { type Config, ledgerPath, loadConfig, resolveConfig } from "../pi/src/config.ts";
+import {
+	appendEvent,
+	burndownFor,
+	derive,
+	discardLines,
+	formatCounts,
+	formatItem,
+	Ledger,
+	normalize,
+	parseLine,
+	readView,
+	SCHEMA_VERSION,
+	STATUSES,
+} from "../pi/src/ledger.ts";
 import {
 	DEFAULT_ROW_STALL_MINUTES,
 	deriveAcceptance,
+	editRows,
 	formatAcceptance,
 	loadRows,
 	notARow,
 	pace,
 	type Rows,
+	rowLines,
 	rowsPathFor,
 } from "../pi/src/rows.ts";
 import { lineViolations } from "../pi/src/schema.ts";
@@ -41,6 +59,9 @@ export const USAGE = `usage: tattlectl [--config FILE] [--dir DIR] [--rows FILE]
   log [LEDGER] [--since N] [--item I] [--by W] [--limit N] [-f]
   check [LEDGER]                        lint the lines; exit 1 on problems
   rows [LEDGER] [--all]                 acceptance rows not landed (--all: every row)
+  rows [LEDGER] --add L,L [--family F] | --close L,L   keep a hand-made burndown list
+  discard ITEM[,ITEM...] [LEDGER] --reason R [--superseded-by I] [--by W]
+                                        drop obsolete or absorbed work (written as W, default director)
   state|events|snapshot LEDGER [--since N]   JSON (schema/state.v1)
 A ledger's acceptance rows are <ledger>.rows.json beside it; --rows FILE reads them from FILE instead.`;
 
@@ -72,6 +93,11 @@ function parse(argv: string[]) {
 			status: { type: "string" },
 			item: { type: "string" },
 			by: { type: "string" },
+			reason: { type: "string" },
+			add: { type: "string" },
+			close: { type: "string" },
+			family: { type: "string" },
+			"superseded-by": { type: "string" },
 			since: { type: "string" },
 			limit: { type: "string" },
 			follow: { type: "boolean", short: "f" },
@@ -84,10 +110,10 @@ function parse(argv: string[]) {
 	return { values, positionals, since: int(values.since, "--since"), limit: int(values.limit, "--limit") };
 }
 
-/** tattle.json as the pi tools read it, with --dir overriding its `dir`. */
+/** The config as the pi tools resolve it (TATTLE_HOME, else tattle.json), with --dir overriding its `dir`. */
 function config(values: { config?: string; dir?: string }, vars: Record<string, string | undefined>): Config {
 	const agentDir = vars.PI_CODING_AGENT_DIR || join(vars.HOME || homedir(), ".pi", "agent");
-	const loaded = loadConfig(values.config ?? join(agentDir, "tattle.json"));
+	const loaded = values.config ? loadConfig(values.config) : resolveConfig(join(agentDir, "tattle.json"), vars);
 	if (loaded.ok) return values.dir ? { ...loaded.config, dir: values.dir } : loaded.config;
 	if (values.dir && (loaded.missing || values.config === undefined)) {
 		return { dir: values.dir, brokers: {}, wake: [], pollMs: 0, rowStallMinutes: DEFAULT_ROW_STALL_MINUTES };
@@ -261,6 +287,11 @@ export function run(argv: string[], env: Env = {}): Out {
 			}
 			case "rows": {
 				const { name, path } = existing(resolve(rest[0], cfg));
+				// --add/--close keep a hand-made list in the sidecar, then show it
+				for (const op of ["add", "close"] as const) {
+					const labels = a.values[op];
+					if (labels !== undefined) editRows(rowsPathFor(path), op, labels.split(","), a.values.family);
+				}
 				const rows = rowsFor(path, a.values.rows);
 				if (!rows) throw new Error(`${name} declares no acceptance rows (no ${rowsPathFor(path)}; or pass --rows FILE)`);
 				const l = new Ledger(path).refresh();
@@ -268,15 +299,24 @@ export function run(argv: string[], env: Env = {}): Out {
 				const acc = deriveAcceptance(rows, states.values(), l.events);
 				const c = clock();
 				const out = [`${name} cursor=${l.lines} ${formatAcceptance(acc, { pace: pace(acc, l.events, c.now, c.stallMinutes), now: c.now })} total=${acc.total}`];
-				for (const r of acc.rows) {
-					if (!a.values.all && (!r.open || r.state === "landed")) continue;
-					const at = r.landed ?? r.reported;
-					const items = r.items.map((i) => `${i}:${states.get(i)?.status ?? "?"}`);
-					out.push([r.label, r.state, at ? `#${at.seq}@${at.item}` : "", items.length ? `items=${items.join(",")}` : ""].filter(Boolean).join(" "));
-				}
-				for (const st of acc.strays) out.push(`! #${st.seq} ${st.item} ${st.field} ${JSON.stringify(st.label)} is not a row`);
-				if (acc.unmapped.length) out.push(`! unmapped: ${acc.unmapped.join(",")}`);
+				out.push(...rowLines(acc, states, a.values.all));
 				return { code: 0, out: out.join("\n") };
+			}
+			case "discard": {
+				if (!rest[0]) throw new UsageError("discard needs an ITEM (or ITEM,ITEM,...)");
+				if (!a.values.reason?.trim()) throw new UsageError("discard needs --reason: why the work is dropped");
+				const { name, path } = existing(resolve(rest[1], cfg));
+				const l = new Ledger(path).refresh();
+				const items = [...new Set(rest[0].split(",").map((x) => x.trim()).filter(Boolean))];
+				const lines = discardLines(derive(l.events), items, a.values.reason.trim(), a.values["superseded-by"]);
+				const by = a.values.by?.trim() || "director";
+				for (const line of lines) {
+					const rec = { v: SCHEMA_VERSION, ts: now().toISOString(), by, ...line };
+					if (rec.superseded_by === undefined) delete rec.superseded_by;
+					appendEvent(path, rec, { create: false });
+				}
+				const after = derive(l.refresh().events);
+				return { code: 0, out: items.map((id) => `${name} ${formatItem(after.get(id)!)}`).join("\n") };
 			}
 			case "state":
 			case "events":
@@ -285,7 +325,7 @@ export function run(argv: string[], env: Env = {}): Out {
 				if (a.since !== undefined && cmd !== "events") throw new UsageError("--since is for events only");
 				// A missing ledger is an empty one here, as for every tattle reader.
 				const { path } = resolve(rest[0], cfg);
-				return { code: 0, out: JSON.stringify(document(cmd, path, a.since ?? 0, rowsFor(path, a.values.rows))) };
+				return { code: 0, out: JSON.stringify(document(cmd, path, a.since ?? 0, rowsFor(path, a.values.rows), clock())) };
 			}
 			default:
 				throw new UsageError(`unknown command ${JSON.stringify(cmd)}`);
@@ -297,11 +337,18 @@ export function run(argv: string[], env: Env = {}): Out {
 }
 
 /** The read-side documents: the boundary arson (and any other reader) builds on. */
-export function document(kind: "state" | "events" | "snapshot", path: string, since = 0, rows?: Rows): Record<string, unknown> {
+export function document(
+	kind: "state" | "events" | "snapshot",
+	path: string,
+	since = 0,
+	rows?: Rows,
+	clock?: { now: Date; stallMinutes: number },
+): Record<string, unknown> {
 	const ledger = new Ledger(path).refresh();
 	const head = { schema: SCHEMA_VERSION, kind, ledger: path, cursor: ledger.lines, bad_lines: ledger.bad };
 	if (kind === "events") return { ...head, events: ledger.since(since) };
-	const items = [...derive(ledger.events).values()];
+	// Ranked against its burndown list when it declares one, as ledger_read ranks it.
+	const items = [...derive(ledger.events, rows ? burndownFor(rows, ledger.events, clock) : undefined).values()];
 	const counts = Object.fromEntries(STATUSES.map((st) => [st, items.filter((it) => it.status === st).length]));
 	const acceptance = rows ? { acceptance: deriveAcceptance(rows, items, ledger.events) } : {};
 	if (kind === "state") return { ...head, counts, items, ...acceptance };

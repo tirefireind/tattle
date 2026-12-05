@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_POLL_MS, DEFAULT_WAKE, ledgerPath, loadConfig, parseConfig } from "../src/config.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DEFAULT_POLL_MS, DEFAULT_WAKE, ledgerPath, loadConfig, parseConfig, resolveConfig } from "../src/config.ts";
+import { scratch } from "./helpers.ts";
 
 const ok = (text: string) => {
 	const r = parseConfig(text);
@@ -48,4 +51,23 @@ test("ledgerPath confines every name to <dir>/<name>.jsonl", () => {
 		assert.throws(() => ledgerPath(c, bad), /bad ledger name/, bad);
 	}
 	assert.throws(() => ledgerPath(ok('{"dir": "/x"}'), undefined), /no ledger named/);
+});
+
+test("TATTLE_HOME is the ledger dir, configured by its own tattle.json or by the defaults", () => {
+	const home = join(scratch(), "home");
+	mkdirSync(home);
+	const bare = resolveConfig("/nonexistent/tattle.json", { TATTLE_HOME: `${home}/` });
+	assert.ok(bare.ok);
+	assert.equal(bare.ok && bare.config.dir, home);
+	assert.deepEqual(bare.ok && [bare.config.default, bare.config.brokers, bare.config.wake], [undefined, {}, DEFAULT_WAKE]);
+	writeFileSync(join(home, "tattle.json"), JSON.stringify({ default: "plan", wake: ["blocked"] }));
+	const own = resolveConfig("/nonexistent/tattle.json", { TATTLE_HOME: home });
+	assert.deepEqual(own.ok && [own.config.dir, own.config.default, own.config.wake], [home, "plan", ["blocked"]]);
+	writeFileSync(join(home, "tattle.json"), JSON.stringify({ dir: "/elsewhere" }));
+	const moved = resolveConfig("/nonexistent/tattle.json", { TATTLE_HOME: home });
+	assert.match(!moved.ok ? moved.error : "", /TATTLE_HOME.*its own dir/);
+	const relative = resolveConfig("/nonexistent/tattle.json", { TATTLE_HOME: "ledgers" });
+	assert.match(!relative.ok ? relative.error : "", /TATTLE_HOME must be an absolute path/);
+	const none = resolveConfig("/nonexistent/tattle.json", {});
+	assert.equal(!none.ok && none.missing, true, "without TATTLE_HOME, the agent's tattle.json as before");
 });

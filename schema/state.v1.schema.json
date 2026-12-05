@@ -29,7 +29,7 @@
     "counts": {
       "type": "object",
       "description": "Items per status",
-      "required": ["blocked", "review", "claimed", "ready", "waiting", "integrated"],
+      "required": ["blocked", "review", "claimed", "ready", "waiting", "integrated", "discarded"],
       "additionalProperties": false,
       "properties": {
         "blocked": { "$ref": "#/$defs/count" },
@@ -37,7 +37,8 @@
         "claimed": { "$ref": "#/$defs/count" },
         "ready": { "$ref": "#/$defs/count" },
         "waiting": { "$ref": "#/$defs/count" },
-        "integrated": { "$ref": "#/$defs/count" }
+        "integrated": { "$ref": "#/$defs/count" },
+        "discarded": { "$ref": "#/$defs/count" }
       }
     },
     "items": {
@@ -84,7 +85,7 @@
     },
     "count": { "type": "integer", "minimum": 0 },
     "labels": { "type": "array", "items": { "type": "string" } },
-    "status": { "enum": ["blocked", "review", "claimed", "ready", "waiting", "integrated"] },
+    "status": { "enum": ["blocked", "review", "claimed", "ready", "waiting", "integrated", "discarded"] },
     "awaits": {
       "enum": ["orchestrator", "owner"],
       "description": "Who can unblock: the orchestrator, or only the human owner"
@@ -101,6 +102,8 @@
         "by": { "type": "string", "description": "Author, `?` when the line has none" },
         "event": { "type": "string", "description": "Any event name: readers show unknown ones and derive nothing from them" },
         "item": { "type": "string" },
+        "command_id": { "type": "string" },
+        "payload_hash": { "type": "string" },
         "lane": { "type": "string" },
         "depends": { "$ref": "#/$defs/labels" },
         "done": { "type": "string" },
@@ -116,7 +119,8 @@
         "blocker": { "type": "string" },
         "next": { "type": "string" },
         "awaits": { "$ref": "#/$defs/awaits" },
-        "suggest": { "type": "string" }
+        "suggest": { "type": "string" },
+        "superseded_by": { "type": "string", "description": "On discarded: the item that absorbed or replaced it" }
       }
     },
     "stamp": {
@@ -158,6 +162,15 @@
         "blocker": { "type": "string" },
         "next": { "type": "string" },
         "awaits": { "$ref": "#/$defs/awaits" }
+      }
+    },
+    "discard": {
+      "allOf": [{ "$ref": "#/$defs/stamp" }],
+      "required": ["reason"],
+      "unevaluatedProperties": false,
+      "properties": {
+        "reason": { "type": "string", "description": "Why the work was dropped (the event's note)" },
+        "superseded_by": { "type": "string", "description": "The item that absorbed or replaced it; what depended on the item depends on this instead" }
       }
     },
     "discovery": {
@@ -252,7 +265,11 @@
         "discovered",
         "firstSeq",
         "lastSeq",
-        "updated"
+        "updated",
+        "hasProgress",
+        "resumable",
+        "score",
+        "stale"
       ],
       "additionalProperties": false,
       "properties": {
@@ -261,7 +278,7 @@
         "queued": { "type": "boolean", "description": "False for items that only ever appeared through worker events" },
         "lane": { "type": "string", "description": "From the latest `queued`" },
         "depends": { "$ref": "#/$defs/labels", "description": "From the latest `queued`" },
-        "unmet": { "$ref": "#/$defs/labels", "description": "Dependencies not yet integrated; empty unless waiting" },
+        "unmet": { "$ref": "#/$defs/labels", "description": "Dependencies not yet met, empty unless waiting: one discarded for a successor is that successor's, one discarded without is met" },
         "done": { "type": "string", "description": "Done-criteria, from the latest `queued`" },
         "worktree": { "type": "string", "description": "From the latest `queued`" },
         "rows": { "$ref": "#/$defs/labels", "description": "Acceptance rows it advances, from the latest `queued` naming any; as written, declared or not (see acceptance.strays)" },
@@ -273,11 +290,17 @@
         "checkpoints": { "type": "array", "items": { "$ref": "#/$defs/checkpoint" }, "description": "Every checkpoint, oldest first, across re-queues" },
         "integrated": { "$ref": "#/$defs/integration", "description": "The latest integration" },
         "block": { "$ref": "#/$defs/block", "description": "Present exactly when status is blocked" },
+        "discarded": { "$ref": "#/$defs/discard", "description": "Present exactly when status is discarded" },
         "closes": { "$ref": "#/$defs/labels", "description": "Every label closed by its checkpoints and integrations, first-seen order, as written: only those in acceptance.rows count" },
         "discovered": { "type": "array", "items": { "$ref": "#/$defs/discovery" } },
         "firstSeq": { "$ref": "#/$defs/seq" },
         "lastSeq": { "$ref": "#/$defs/seq" },
-        "updated": { "type": "string", "description": "ts of the last event on the item" }
+        "updated": { "type": "string", "description": "ts of the last event on the item" },
+        "hasProgress": { "type": "boolean", "description": "Work was done on it: a checkpoint, a commit or a closed label; a bare claim and release is not" },
+        "resumable": { "type": "boolean", "description": "Not integrated, not held, and has progress: started work to finish before new work" },
+        "score": { "type": "number", "description": "How actionable it is now, higher first (pi/src/ledger.ts `actionability`); 0 when integrated or discarded" },
+        "stale": { "type": "boolean", "description": "Open, unheld and at the bottom of the stack: untouched for 120 lines holding nothing up, or scored under 10" },
+        "burndown": { "enum": ["direct", "enabling", "unmapped"], "description": "Live, on a ledger that declares rows: direct names an open row, enabling is what such an item depends on, unmapped is neither" }
       },
       "allOf": [
         {
@@ -293,6 +316,11 @@
         {
           "if": { "properties": { "status": { "const": "integrated" } } },
           "then": { "required": ["integrated"], "properties": { "pending": { "const": 0 } } }
+        },
+        {
+          "if": { "properties": { "status": { "const": "discarded" } } },
+          "then": { "required": ["discarded"], "properties": { "pending": { "const": 0 } } },
+          "else": { "not": { "required": ["discarded"] } }
         }
       ]
     }

@@ -114,6 +114,43 @@ export function loadConfig(path: string): Loaded {
 	return parseConfig(text, path);
 }
 
+/**
+ * The config a session or script works under. A host that owns the ledgers says where with
+ * `TATTLE_HOME`: that directory is the ledger dir, and a `tattle.json` inside it (whose `dir`, if it
+ * names one, must be the home itself) sets the rest. A home without one is complete on the
+ * defaults. Without `TATTLE_HOME`, the agent's own tattle.json at `configPath`, as before.
+ */
+export function resolveConfig(configPath: string, env: Record<string, string | undefined>): Loaded {
+	const home = env.TATTLE_HOME?.trim();
+	if (!home) return loadConfig(configPath);
+	if (!isAbsolute(home)) {
+		return { ok: false, missing: false, error: `TATTLE_HOME must be an absolute path, not ${JSON.stringify(home)}` };
+	}
+	const dir = normalize(home).replace(/\/+$/, "") || "/";
+	const own = join(dir, "tattle.json");
+	let text: string;
+	try {
+		text = readFileSync(own, "utf8");
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false, missing: false, error: `${own}: ${(e as Error).message}` };
+		return { ok: true, config: { dir, brokers: {}, wake: DEFAULT_WAKE, pollMs: DEFAULT_POLL_MS, rowStallMinutes: DEFAULT_ROW_STALL_MINUTES } };
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch (e) {
+		return { ok: false, missing: false, error: `${own}: not JSON (${(e as Error).message})` };
+	}
+	if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+		const named = (raw as Record<string, unknown>).dir;
+		if (named !== undefined && (typeof named !== "string" || normalize(named).replace(/\/+$/, "") !== dir)) {
+			return { ok: false, missing: false, error: `${own}: a TATTLE_HOME's tattle.json may only name its own dir` };
+		}
+		return parseConfig(JSON.stringify({ ...raw, dir }), own);
+	}
+	return parseConfig(text, own);
+}
+
 /** Resolve a model-supplied ledger name (or the default) to its file. Throws on anything else. */
 export function ledgerPath(config: Config, name: string | undefined): { name: string; path: string } {
 	let n = (name ?? "").trim().replace(/\.jsonl$/, "");

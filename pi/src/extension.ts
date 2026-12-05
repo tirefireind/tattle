@@ -10,14 +10,18 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
-import { type Config, ledgerPath, loadConfig } from "./config.ts";
+import { type Config, ledgerPath, resolveConfig } from "./config.ts";
 import {
 	AWAITS,
 	appendEvent,
+	burndownFor,
 	derive,
+	discardLines,
 	EVENTS,
+	findOverlaps,
 	formatEvent,
 	formatItem,
+	hygieneNudge,
 	type ItemState,
 	Ledger,
 	type LedgerEvent,
@@ -26,7 +30,7 @@ import {
 	SCHEMA_VERSION,
 	STATUSES,
 } from "./ledger.ts";
-import { deriveAcceptance, LABEL, loadRows, notARow, pace, type Rows, rowsPathFor } from "./rows.ts";
+import { deriveAcceptance, editRows, formatAcceptance, LABEL, loadRows, notARow, pace, type Rows, rowLines, rowsPathFor } from "./rows.ts";
 
 export interface Options {
 	configPath: string;
@@ -52,6 +56,8 @@ export function gitHead(cwd = process.cwd()): string | undefined {
 
 export const TOOLS = [
 	"ledger_queue",
+	"ledger_discard",
+	"ledger_rows",
 	"ledger_integrate",
 	"ledger_claim",
 	"ledger_checkpoint",
@@ -89,6 +95,18 @@ function text(t: string, details: Json = {}) {
 function item(v: unknown): string {
 	const id = typeof v === "string" ? v.trim() : "";
 	if (!ITEM_ID.test(id)) throw new Error(`bad item id ${JSON.stringify(v)}`);
+	return id;
+}
+
+/** An item of ledger `name`. Its id never repeats the ledger's name: `plan/x` in `plan` would be a
+ * second item quietly aliasing `x`, which nothing reconciles. */
+function itemIn(name: string, v: unknown): string {
+	const id = item(v);
+	if (id.startsWith(`${name}/`)) {
+		throw new Error(
+			`item ${JSON.stringify(id)} repeats its ledger's name: in ledger ${name} it is ${JSON.stringify(id.slice(name.length + 1))}`,
+		);
+	}
 	return id;
 }
 
@@ -158,7 +176,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	const who = () => pi.getSessionName()?.trim() || env.PI_SUBAGENT_NAME?.trim() || "anon";
 
 	function config(): Config {
-		const c = loadConfig(opts.configPath);
+		const c = resolveConfig(opts.configPath, env);
 		if (!c.ok) throw new Error(`tattle not configured: ${c.error}`);
 		return c.config;
 	}
@@ -183,35 +201,80 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 		return { name: p.name, ledger: l.refresh() };
 	}
 
-	/** Append one event and answer with its sequence number and the item's new state. */
+	/** Who is writing, in a ledger dir that exists: a host-owned ledger refuses a writer with no name. */
+	function writer(): { cfg: Config; me: string } {
+		const cfg = config();
+		checkDir(cfg);
+		const me = who();
+		// A host that owns the ledgers names its writers; a line it cannot attribute is a host defect.
+		if (me === "anon" && env.TATTLE_HOME?.trim()) {
+			throw new Error("a host-owned ledger (TATTLE_HOME) needs a writer's name: the host sets PI_SUBAGENT_NAME");
+		}
+		return { cfg, me };
+	}
+
+	/** Append one line and answer with its sequence number. */
+	function append(ledger: Ledger, me: string, rec: Json, create: boolean): number {
+		const ts = now().toISOString();
+		const full = prune({ v: SCHEMA_VERSION, ts, by: me, ...rec });
+		appendEvent(ledger.path, full, { create });
+		ledger.refresh();
+		for (let i = ledger.events.length - 1; i >= 0; i--) {
+			const e = ledger.events[i];
+			if (e.ts === ts && e.by === me && e.event === rec.event && e.item === rec.item) return e.seq;
+		}
+		return ledger.lines;
+	}
+
+	/**
+	 * Append one event, and any lines it brings with it (`also`), and answer with each one's sequence
+	 * number and its item's new state.
+	 */
 	function post(
 		event: (typeof EVENTS)[number],
 		params: Json,
-		fields: (state: ItemState | undefined, me: string, label: (v: unknown, field: string) => string[] | undefined) => { rec: Json; notes?: string[] },
+		fields: (
+			state: ItemState | undefined,
+			me: string,
+			label: (v: unknown, field: string) => string[] | undefined,
+			states: Map<string, ItemState>,
+			id: string,
+		) => { rec: Json; notes?: string[]; also?: Json[] },
 	) {
-		const cfg = config();
-		checkDir(cfg);
+		const { cfg, me } = writer();
 		const { name, ledger } = open(cfg, params.ledger);
-		const me = who();
-		const id = item(params.item);
-		const before = derive(ledger.events).get(id);
+		const id = itemIn(name, params.item);
+		const states = derive(ledger.events);
 		const label = (v: unknown, field: string) => labels(v, field, name, () => loadRows(rowsPathFor(ledger.path)));
-		const { rec, notes = [] } = fields(before, me, label);
-		const ts = now().toISOString();
-		const full = prune({ v: SCHEMA_VERSION, ts, by: me, event, item: id, ...rec });
-		appendEvent(ledger.path, full, { create: event === "queued" });
-		ledger.refresh();
-		let seq = ledger.lines;
-		for (let i = ledger.events.length - 1; i >= 0; i--) {
-			const e = ledger.events[i];
-			if (e.ts === ts && e.by === me && e.event === event && e.item === id) {
-				seq = e.seq;
-				break;
-			}
+		const { rec, notes = [], also = [] } = fields(states.get(id), me, label, states, id);
+		const seq = append(ledger, me, { event, item: id, ...rec }, event === "queued");
+		// With a burndown list, items are read against it: a side quest says so. A malformed list refuses
+		// only the labels checked against it (above), never the write itself.
+		let rows: Rows | undefined;
+		try {
+			rows = loadRows(rowsPathFor(ledger.path));
+		} catch {
+			rows = undefined;
 		}
-		const after = derive(ledger.events).get(id);
-		const out = [`${name}#${seq} ${event} ${after ? formatItem(after) : id}`, ...notes.map((n) => `! ${n}`)];
-		return text(out.join("\n"), { ledger: name, seq, event, item: id, status: after?.status });
+		const ranked = () =>
+			derive(ledger.events, rows ? burndownFor(rows, ledger.events, { now: now(), stallMinutes: cfg.rowStallMinutes }) : undefined);
+		const out: string[] = [];
+		const show = (n: number, ev: string, item: string) => {
+			const st = ranked().get(item);
+			out.push(`${name}#${n} ${ev} ${st ? formatItem(st) : item}`);
+		};
+		show(seq, event, id);
+		for (const extra of also) show(append(ledger, me, extra, false), String(extra.event), String(extra.item));
+		const after = ranked();
+		if (event === "queued" && after.get(id)?.burndown === "unmapped") {
+			notes.push(
+				`Unmapped task: '${id}' names no burndown rows (rows=[]). Pass rows=[...] to map it (many-to-one) to the burndown ` +
+					"list, link a burndown item's depends to it, or discard side quests with ledger_discard.",
+			);
+		}
+		const nudge = event === "queued" ? hygieneNudge(after) : undefined;
+		out.push(...notes.map((n) => `! ${n}`), ...(nudge ? [nudge] : []));
+		return text(out.join("\n"), { ledger: name, seq, event, item: id, status: after.get(id)?.status });
 	}
 
 	// -- orchestrator verbs -----------------------------------------------------
@@ -236,28 +299,138 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 				done: s("Done-criteria, one line"),
 				worktree: s("Worktree the item is worked in"),
 				note: s("One-line note"),
+				supersedes: {
+					type: "array",
+					items: { type: "string" },
+					description: "Open items this one absorbs or replaces: each is discarded, superseded by this item, with the queue",
+				},
+				allow_duplicate: {
+					type: "boolean",
+					description: "Queue it though it overlaps an open item; only when the two are genuinely distinct work",
+				},
 			},
 			["item", "done"],
 		),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		async execute(_id, params: Json) {
-			return post("queued", params, (st, _me, label) => {
+			return post("queued", params, (st, _me, label, states, id) => {
 				const lane = params.lane === undefined ? undefined : line(params.lane, "lane", 64);
 				if (lane !== undefined && !ITEM_ID.test(lane)) throw new Error(`bad lane ${JSON.stringify(params.lane)}`);
 				const notes: string[] = [];
-				if (st?.queued && st.status !== "integrated") notes.push(`re-queued (was ${st.status}); metadata updated`);
-				return {
-					rec: {
-						lane,
-						depends: ids(params.depends, "depends") ?? [],
-						rows: label(params.rows, "rows"),
-						done: line(params.done, "done", MAX_DONE),
-						worktree: line(params.worktree, "worktree", MAX_TEXT, false),
-						note: line(params.note, "note", MAX_TEXT, false),
-					},
-					notes,
+				if (st?.queued && st.status !== "integrated" && st.status !== "discarded") {
+					notes.push(`re-queued (was ${st.status}); metadata updated`);
+				}
+				const rec = {
+					lane,
+					depends: ids(params.depends, "depends") ?? [],
+					rows: label(params.rows, "rows"),
+					done: line(params.done, "done", MAX_DONE)!,
+					worktree: line(params.worktree, "worktree", MAX_TEXT, false),
+					note: line(params.note, "note", MAX_TEXT, false),
 				};
+				const supersedes = [...new Set(ids(params.supersedes, "supersedes") ?? [])];
+				if (supersedes.includes(id)) throw new Error(`supersedes: ${id} cannot supersede itself`);
+				const also = supersedes.length
+					? discardLines(states, supersedes, `superseded by ${id}`).map((l) => ({ ...l, superseded_by: id }))
+					: [];
+				const overlaps = findOverlaps(states, { item: id, done: rec.done, note: rec.note, rows: rec.rows }, supersedes);
+				if (overlaps.duplicates.length && params.allow_duplicate !== true) {
+					const [first] = overlaps.duplicates;
+					throw new Error(
+						`Refused duplicate ledger item '${id}': overlaps open item(s) ${overlaps.duplicates.map((m) => `${m.id} (${m.why})`).join(", ")} ` +
+							`('${oneLine(first.done ?? "", 100)}'). Update '${first.id}' directly with ledger_queue(item='${first.id}', ...), ` +
+							`pass supersedes=['${first.id}'] to fold and discard it, or pass allow_duplicate=true if genuinely distinct.`,
+					);
+				}
+				if (overlaps.similar.length) {
+					notes.push(
+						`similar open item(s): ${overlaps.similar.map((m) => `${m.id} (${m.why})`).join(", ")}; ` +
+							"if they are one piece of work, fold them with ledger_discard",
+					);
+				}
+				return { rec, notes, also };
 			});
+		},
+	});
+
+	pi.registerTool({
+		name: "ledger_discard",
+		label: "Ledger: discard",
+		description:
+			"Orchestrator: drop work that is obsolete, out of scope or absorbed by another item (terminal until re-queued). " +
+			"What depended on it then depends on `superseded_by`, or, with none, no longer waits on it. Never fake an integration " +
+			"or rewrite an item's done-criteria to say it was superseded: discard it.",
+		promptSnippet: "Discard obsolete or superseded ledger items, one or a batch, with the reason",
+		parameters: obj(
+			{
+				ledger: ledgerParam,
+				item: itemParam,
+				items: { type: "array", items: { type: "string" }, description: "Several item ids to discard at once" },
+				reason: s("Why the work is dropped, one line"),
+				superseded_by: s("The item that absorbed or replaced it, if any"),
+			},
+			["reason"],
+		),
+		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+		async execute(_id, params: Json) {
+			const { cfg, me } = writer();
+			const { name, ledger } = open(cfg, params.ledger);
+			const named = [...(params.item === undefined ? [] : [params.item]), ...((ids(params.items, "items") ?? []) as unknown[])];
+			const list = [...new Set(named.map((v) => itemIn(name, v)))];
+			const reason = line(params.reason, "reason") ?? "";
+			const next = params.superseded_by === undefined ? undefined : itemIn(name, params.superseded_by);
+			const states = derive(ledger.events);
+			const recs = discardLines(states, list, reason, next);
+			const notes = list.flatMap((id) => (states.get(id)?.holder ? [`! ${id} was held by ${states.get(id)!.holder}`] : []));
+			const out = recs.map((rec) => {
+				const n = append(ledger, me, rec, false);
+				const st = derive(ledger.events).get(String(rec.item));
+				return `${name}#${n} discarded ${st ? formatItem(st) : rec.item}`;
+			});
+			const after = derive(ledger.events);
+			const healed = [...after.values()].filter((st) => states.get(st.id)?.status === "waiting" && st.status === "ready").map((st) => st.id);
+			if (healed.length) out.push(`! no longer waiting: ${healed.join(", ")}`);
+			const nudge = hygieneNudge(after);
+			return text([...out, ...notes, ...(nudge ? [nudge] : [])].join("\n"), { ledger: name, items: list, event: "discarded" });
+		},
+	});
+
+	pi.registerTool({
+		name: "ledger_rows",
+		label: "Ledger: rows",
+		description:
+			"Orchestrator: the ledger's burndown list, the rows its items burn down (many items to a row). `read` shows it; " +
+			"`set` replaces it, `add` lists new rows open, `close` closes rows that are done. Make one for work no tracked " +
+			"ledger measures (files to audit, bugs to close); a job's tracked debt ledgers keep their own.",
+		promptSnippet: "Make, read or burn down a ledger's list of acceptance rows",
+		parameters: obj(
+			{
+				ledger: ledgerParam,
+				op: { type: "string", enum: ["read", "set", "add", "close"], description: "What to do with the list" },
+				labels: { type: "array", items: { type: "string" }, description: "set/add/close: the rows, one token each" },
+				family: s("set/add: a grouping shown with the rows"),
+				all: { type: "boolean", description: "read: closed and landed rows too" },
+			},
+			["op"],
+		),
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		async execute(_id, params: Json) {
+			const op = String(params.op);
+			if (!["read", "set", "add", "close"].includes(op)) throw new Error(`op is read, set, add or close, not ${JSON.stringify(params.op)}`);
+			const cfg = op === "read" ? config() : writer().cfg;
+			checkDir(cfg);
+			const { name, ledger } = open(cfg, params.ledger);
+			const path = rowsPathFor(ledger.path);
+			if (op !== "read") {
+				const labels = Array.isArray(params.labels) ? params.labels.map(String) : [];
+				const family = params.family === undefined ? undefined : line(params.family, "family", 64);
+				editRows(path, op as "set" | "add" | "close", labels, family);
+			}
+			const rows = loadRows(path);
+			if (!rows) return text(`${name} has no burndown list; make one with ledger_rows {op: "set", labels: [...]}`);
+			const states = derive(ledger.events, burndownFor(rows, ledger.events));
+			const acc = deriveAcceptance(rows, states.values(), ledger.events);
+			return text([`${name} ${formatAcceptance(acc)}`, ...rowLines(acc, states, params.all === true)].join("\n"), { ledger: name });
 		},
 	});
 
@@ -317,6 +490,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 					notes.push(`stole from ${st.holder}`);
 				}
 				if (st?.status === "integrated") throw new Error(`already integrated at ${st.sha ?? "?"}; the orchestrator must re-queue it`);
+				if (st?.status === "discarded") throw new Error(`discarded (${st.discarded?.reason ?? "?"}); the orchestrator must re-queue it`);
 				if (!st?.queued) notes.push("item was never queued");
 				if (st?.status === "waiting") notes.push(`unmet deps: ${st.unmet.join(",")}`);
 				let base: string | undefined;
@@ -527,7 +701,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 
 	/** One poll: collect new wake-worthy events on every brokered ledger and deliver them as one message. */
 	function tick() {
-		const loaded = loadConfig(opts.configPath);
+		const loaded = resolveConfig(opts.configPath, env);
 		if (!loaded.ok || !ctx) return;
 		const cfg = loaded.config;
 		const me = who();
@@ -583,7 +757,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	/** Start or stop the broker poller to match tattle.json and this session's current name. */
 	function syncBroker() {
 		stopBroker();
-		const loaded = loadConfig(opts.configPath);
+		const loaded = resolveConfig(opts.configPath, env);
 		if (!loaded.ok) return;
 		const names = loaded.config.brokers[who()];
 		if (!names?.length) {
@@ -614,7 +788,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	}
 
 	function syncTools() {
-		const loaded = loadConfig(opts.configPath);
+		const loaded = resolveConfig(opts.configPath, env);
 		if (loaded.ok) return;
 		// Without a ledger dir the tools can only fail: keep them out of the prompt.
 		const ours = new Set<string>(TOOLS);
@@ -649,7 +823,7 @@ export function tattle(pi: ExtensionAPI, opts: Options) {
 	pi.registerCommand("tattle", {
 		description: "Show tattle config, identity and broker state",
 		handler: async (_args, c) => {
-			const loaded = loadConfig(opts.configPath);
+			const loaded = resolveConfig(opts.configPath, env);
 			const lines = [`tattle: by=${who()} config=${opts.configPath}`];
 			if (!loaded.ok) lines.push(loaded.error);
 			else {

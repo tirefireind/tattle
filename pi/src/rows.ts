@@ -11,7 +11,7 @@
 // With rows declared, `closes` (checkpoint, integrated) and `rows` (queued) may
 // only name declared labels: the tools refuse anything else, `tattlectl check`
 // flags it in existing lines, and readers count only those closures.
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { ItemState, LedgerEvent, Stamp } from "./ledger.ts";
 
 export interface Row {
@@ -115,6 +115,23 @@ export interface RowState {
 	landed?: Closure;
 	/** Items queued as advancing it (`rows` on their latest `queued`), first-seen order. */
 	items: string[];
+}
+
+export interface OpenFamilies {
+	familyByLabel: ReadonlyMap<string, string>;
+	familyOpen: ReadonlyMap<string, number>;
+}
+
+/** Index the families of rows that are still open after integrations. */
+export function openFamilies(openRows: RowState[]): OpenFamilies {
+	const familyByLabel = new Map<string, string>();
+	const familyOpen = new Map<string, number>();
+	for (const row of openRows) {
+		if (!row.family) continue;
+		familyByLabel.set(row.label, row.family);
+		familyOpen.set(row.family, (familyOpen.get(row.family) ?? 0) + 1);
+	}
+	return { familyByLabel, familyOpen };
 }
 
 /** A `closes` or `rows` entry naming no declared row. */
@@ -274,4 +291,64 @@ export function formatAcceptance(a: Acceptance, p?: { pace: Pace; now: Date }): 
 		if (p.pace.stalled !== undefined) parts.push(`ROW-STALL ${p.pace.stalled}m`);
 	}
 	return parts.join(" ");
+}
+
+/** Marks a list Firestorm writes from a job's tracked debt ledgers; it is rewritten as they move. */
+export const SYNCED_SOURCE = "firestorm: tracked debt ledgers";
+
+/**
+ * Make or change a hand-made burndown list: `set` replaces it, `add` lists new rows open, `close`
+ * closes listed ones. Refuses a list Firestorm keeps, and anything rows.v1 would refuse.
+ */
+export function editRows(path: string, op: "set" | "add" | "close", labels: string[], family?: string): Rows {
+	let doc: Record<string, unknown> & { rows: Record<string, unknown>[] } = { rows: [] };
+	let text: string | undefined;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+	}
+	if (text !== undefined) {
+		parseRows(text, path);
+		doc = JSON.parse(text);
+		if (doc.source === SYNCED_SOURCE) {
+			throw new Error(`Firestorm writes this list from your tracked debt ledgers (${path}); it changes as they do. Map items onto its rows instead.`);
+		}
+	}
+	const list = [...new Set(labels.map((l) => l.trim()))];
+	if (!list.length) throw new Error("name the rows: labels=[...]");
+	const bad = list.filter((l) => !LABEL.test(l));
+	if (bad.length) throw new Error(`bad label ${bad.map((l) => JSON.stringify(l)).join(", ")}: one token, no whitespace, quotes or commas`);
+	const fresh = (label: string) => ({ label, status: "OPEN", ...(family ? { family } : {}) });
+	const listed = new Set(doc.rows.map((r) => r.label));
+	if (op === "set") doc.rows = list.map(fresh);
+	else if (op === "add") {
+		const dup = list.filter((l) => listed.has(l));
+		if (dup.length) throw new Error(`already listed: ${dup.join(", ")}`);
+		doc.rows.push(...list.map(fresh));
+	} else {
+		const missing = list.filter((l) => !listed.has(l));
+		if (missing.length) throw new Error(`not listed: ${missing.join(", ")}`);
+		for (const r of doc.rows) if (list.includes(String(r.label))) r.status = "CLOSED";
+	}
+	const out = `${JSON.stringify(doc, null, 1)}\n`;
+	const rows = parseRows(out, path);
+	const staged = `${path}.${process.pid}.tmp`;
+	writeFileSync(staged, out);
+	renameSync(staged, path);
+	return rows;
+}
+
+/** One line per row: `label state [#seq@item] [items=id:status,…]`; open and unlanded only, unless `all`. */
+export function rowLines(a: Acceptance, states: Map<string, ItemState>, all = false): string[] {
+	const out: string[] = [];
+	for (const r of a.rows) {
+		if (!all && (!r.open || r.state === "landed")) continue;
+		const at = r.landed ?? r.reported;
+		const items = r.items.map((i) => `${i}:${states.get(i)?.status ?? "?"}`);
+		out.push([r.label, r.state, at ? `#${at.seq}@${at.item}` : "", items.length ? `items=${items.join(",")}` : ""].filter(Boolean).join(" "));
+	}
+	for (const st of a.strays) out.push(`! #${st.seq} ${st.item} ${st.field} ${JSON.stringify(st.label)} is not a row`);
+	if (a.unmapped.length) out.push(`! unmapped: ${a.unmapped.join(",")}`);
+	return out;
 }

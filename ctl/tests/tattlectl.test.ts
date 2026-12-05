@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -58,6 +58,7 @@ test("a ledger is a bare name through tattle.json, or a path", () => {
 	assert.equal(run(["items"], env).out, byName, "default ledger from tattle.json");
 	assert.equal(run(["items", "pr1"], { ...env, vars: {} }).code, 2, "no tattle.json, no --dir");
 	assert.equal(run(["--dir", dir, "items", "pr1"], { ...env, vars: { HOME: "/nonexistent" } }).out, byName);
+	assert.equal(run(["items", "pr1"], { ...env, vars: { TATTLE_HOME: dir, HOME: "/nonexistent" } }).out, byName, "TATTLE_HOME is the dir");
 	const typo = run(["items", "../pr1.jsonl"], env);
 	assert.deepEqual([typo.code, typo.out.startsWith("tattlectl: no ledger at ../pr1.jsonl")], [1, true], "a path is a path");
 	assert.equal(JSON.parse(run(["state", "../pr1.jsonl"], env).out).cursor, 0, "but a reader sees a missing ledger as empty");
@@ -111,4 +112,34 @@ test("usage errors exit 2 and say what was wrong", () => {
 		assert.match(got.out, /usage: tattlectl/);
 	}
 	assert.equal(run(["--help"], env).code, 0);
+});
+
+test("discard drops work as the owner, heals what waited on it, and refuses what cannot be dropped", () => {
+	const { ledger, env } = fixture();
+	writeFileSync(ledger, `${LINES.join("\n")}\n`); // no write in flight
+	// b waits on a, which is blocked; the owner drops a.
+	assert.equal(run(["discard", "a", "pr1"], env).code, 2, "a reason is required");
+	const got = run(["discard", "a", "pr1", "--reason", "the license question killed it"], env);
+	assert.equal(got.code, 0, got.out);
+	assert.equal(got.out, "pr1 a discarded lane=source");
+	const states = Object.fromEntries(
+		(JSON.parse(run(["state", ledger], env).out).items as { id: string; status: string }[]).map((it) => [it.id, it.status]),
+	);
+	assert.equal(states.a, "discarded");
+	assert.notEqual(states.b, "waiting", "what depended on it is no longer stranded");
+	const last = JSON.parse(readFileSync(ledger, "utf8").trimEnd().split("\n").at(-1)!);
+	assert.deepEqual([last.by, last.event, last.item, last.note], ["director", "discarded", "a", "the license question killed it"]);
+	assert.match(run(["discard", "a", "pr1", "--reason", "again"], env).out, /already discarded/);
+	assert.match(run(["discard", "nope", "pr1", "--reason", "x"], env).out, /no item nope/);
+	assert.equal(run(["check", ledger], env).out.includes("discarded"), false, "a discard line is a valid v1 line");
+});
+
+test("rows --add and --close keep a hand-made burndown list", () => {
+	const { ledger, env } = fixture();
+	writeFileSync(ledger, `${LINES.join("\n")}\n`);
+	const added = run(["rows", "pr1", "--add", "rfc:1,rfc:2", "--family", "rfc"], env);
+	assert.equal(added.code, 0, added.out);
+	assert.match(added.out, /^pr1 cursor=7 rows_open=2\/2 [^\n]*\nrfc:1 open\nrfc:2 open\n! unmapped: a,b$/);
+	assert.match(run(["rows", "pr1", "--close", "rfc:2"], env).out, /rows_open=1\/1 [^\n]*\nrfc:1 open\n/);
+	assert.match(run(["rows", "pr1", "--close", "rfc:9"], env).out, /not listed: rfc:9/);
 });

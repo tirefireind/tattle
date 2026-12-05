@@ -58,6 +58,16 @@ apply without `/reload`. Without a config the tools are deactivated, so an
 unconfigured session pays nothing for them in its prompt. `/tattle` shows the
 config, the session's identity and the broker's state.
 
+### A host-owned home: `TATTLE_HOME`
+
+A host that owns the ledgers (Firestorm gives each job one) sets `TATTLE_HOME` to
+an absolute directory instead. That directory is the ledger dir, and it wins over
+the agent's tattle.json. A `tattle.json` inside it sets the other keys; its `dir`,
+if it names one, must be the home itself. A home with no tattle.json runs on the
+defaults: no default ledger and no brokers. `tattlectl` resolves the same way,
+and `--config` or `--dir` still override it. Under a home, a writer with no name (no pi session name
+and no `$PI_SUBAGENT_NAME`) is refused rather than stamped `anon`: the host names its writers.
+
 Sandboxed workers need `dir` bound read-write. If it is missing, every call fails
 with "ledger dir … is missing (not bound into this sandbox?)" rather than
 creating a private copy nobody else can see.

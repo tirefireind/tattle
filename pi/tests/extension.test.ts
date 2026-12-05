@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -53,6 +53,24 @@ test("registers the verbs; without a config they are kept out of the prompt", as
 	await assert.rejects(s.call("ledger_read", {}), /not configured/);
 });
 
+test("TATTLE_HOME configures the tools with no tattle.json anywhere", async () => {
+	const { dir } = setup();
+	const s = await session("/nonexistent/tattle.json", "director", { env: { TATTLE_HOME: dir } });
+	assert.deepEqual(s.active, ["read", "bash", ...TOOLS]);
+	assert.equal(await s.call("ledger_queue", { ledger: "plan", item: "a", done: "d" }), "plan#1 queued a ready");
+	assert.equal(lines(join(dir, "plan.jsonl"))[0].item, "a");
+});
+
+test("a host-owned home refuses a writer with no name rather than stamping anon", async () => {
+	const { dir } = setup();
+	const s = await session("/nonexistent/tattle.json", undefined, { env: { TATTLE_HOME: dir } });
+	await assert.rejects(s.call("ledger_queue", { ledger: "plan", item: "a", done: "d" }), /needs a writer's name/);
+	assert.equal(existsSync(join(dir, "plan.jsonl")), false);
+	const named = await session("/nonexistent/tattle.json", undefined, { env: { TATTLE_HOME: dir, PI_SUBAGENT_NAME: "head:sv-x" } });
+	assert.equal(await named.call("ledger_queue", { ledger: "plan", item: "a", done: "d" }), "plan#1 queued a ready");
+	assert.equal(lines(join(dir, "plan.jsonl"))[0].by, "head:sv-x");
+});
+
 test("a broken config is reported", async () => {
 	const { configPath } = setup({ wake: ["nope"] });
 	const s = await session(configPath, "w");
@@ -83,7 +101,7 @@ test("the full orchestrator/worker round trip, tersely", async () => {
 		"work#4 checkpoint feat claimed @worker-1 lane=core sha=abcdef0123 ckpts=1",
 	);
 	assert.equal(await w.call("ledger_discover", { item: "feat", note: "docs stale", suggest: "feat-docs" }), "work#5 discovered feat claimed @worker-1 lane=core sha=abcdef0123 ckpts=1 found=1");
-	assert.equal(await w.call("ledger_release", { item: "feat" }), "work#6 released feat review lane=core sha=abcdef0123 ckpts=1 found=1");
+	assert.equal(await w.call("ledger_release", { item: "feat" }), "work#6 released feat review resumable lane=core sha=abcdef0123 ckpts=1 found=1");
 	assert.equal(await d.call("ledger_integrate", { item: "feat", sha: "abcdef0123456789" }), "work#7 integrated feat integrated lane=core sha=abcdef0123 found=1");
 
 	const recs = lines(ledger);
@@ -125,6 +143,13 @@ test("writes stay inside the configured dir", async () => {
 	// only queued may create a ledger: a worker typo must not fork the protocol
 	await assert.rejects(s.call("ledger_claim", { ledger: "wrok", item: "x" }), /no ledger/);
 	await assert.rejects(s.call("ledger_queue", { item: "has space", done: "d" }), /bad item id/);
+	// An item id never repeats its ledger's name: `plan/x` in ledger `plan` is a second item, aliasing `x`.
+	await s.call("ledger_queue", { ledger: "plan", item: "walker-reader", done: "d" });
+	await assert.rejects(
+		s.call("ledger_claim", { ledger: "plan", item: "plan/walker-reader" }),
+		/repeats its ledger's name: in ledger plan it is "walker-reader"/,
+	);
+	await assert.rejects(s.call("ledger_queue", { ledger: "plan", item: "plan/other", done: "d" }), /repeats its ledger's name/);
 	await assert.rejects(s.call("ledger_checkpoint", { item: "x", sha: "zzz", evidence: "e", receipt: "r" }), /bad sha/);
 	await assert.rejects(s.call("ledger_block", { item: "x", blocker: "  \n " }), /blocker is required/);
 });
@@ -297,11 +322,122 @@ test("a claim records the commit the worker starts from", async () => {
 	assert.match(await d.call("ledger_read", {}), /claimed a base=0123456789$/m, "events show it short");
 });
 
-test("gitHead reads a real checkout and is undefined outside one", () => {
+test("gitHead reads a real checkout and is undefined outside one", (t) => {
 	const repo = scratch();
+	// Scratch can be inside the source checkout when Bazel runs the test locally.
+	const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+	process.env.GIT_CEILING_DIRECTORIES = dirname(repo);
+	t.after(() => {
+		if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+		else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+	});
 	assert.equal(gitHead(repo), undefined);
 	execFileSync("git", ["init", "-q", repo]);
 	execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
 	const sha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 	assert.equal(gitHead(repo), sha);
+});
+
+test("ledger_discard drops work in a batch, hands its dependents on, and refuses landed work", async () => {
+	const { configPath, ledger } = setup();
+	const d = await session(configPath, "director");
+	await d.call("ledger_queue", { item: "old-a", done: "the first old way of building station clamps" });
+	await d.call("ledger_queue", { item: "old-b", done: "the second old way of routing walker gaits" });
+	await d.call("ledger_queue", { item: "canon", done: "the canonical docking plan", allow_duplicate: true });
+	await d.call("ledger_queue", { item: "after", done: "built on the old way", depends: ["old-a"] });
+	await assert.rejects(d.call("ledger_discard", { item: "old-a" }), /reason/);
+	assert.equal(
+		await d.call("ledger_discard", { items: ["old-a", "old-b"], reason: "folded into the canonical plan", superseded_by: "canon" }),
+		[
+			"work#5 discarded old-a discarded superseded_by=canon",
+			"work#6 discarded old-b discarded superseded_by=canon",
+		].join("\n"),
+	);
+	const recs = lines(ledger);
+	assert.deepEqual(
+		[recs[4].event, recs[4].item, recs[4].note, recs[4].superseded_by, recs[4].by],
+		["discarded", "old-a", "folded into the canonical plan", "canon", "director"],
+	);
+	assert.match(await d.call("ledger_read", { item: "after" }), /^work cursor=6 [^\n]*\nafter waiting unmet=canon /);
+	await assert.rejects(d.call("ledger_discard", { item: "old-a", reason: "x" }), /already discarded/);
+	await d.call("ledger_integrate", { item: "canon", sha: "abcdef0" });
+	await assert.rejects(d.call("ledger_discard", { item: "canon", reason: "x" }), /integrated .*not discarded/);
+	await assert.rejects(d.call("ledger_discard", { item: "after", reason: "x", superseded_by: "nope" }), /no item nope/);
+	// a worker cannot pick discarded work back up
+	const w = await session(configPath, undefined, { env: { PI_SUBAGENT_NAME: "worker-1" } });
+	await assert.rejects(w.call("ledger_claim", { item: "old-b" }), /discarded \(folded into the canonical plan\)/);
+});
+
+test("ledger_queue refuses a duplicate of open work, folds what it supersedes, and warns on a near miss", async () => {
+	const { configPath, ledger } = setup();
+	const d = await session(configPath, "director");
+	await d.call("ledger_queue", { item: "rehome-native-owner-tests", done: "Rehome the native owner tests out of the Godot suite into Rust unit tests" });
+	await d.call("ledger_queue", { item: "walker-gait", done: "Walker gait reads the native owner" });
+	await assert.rejects(
+		d.call("ledger_queue", { item: "native-owner-test-rehoming", done: "Rehome native owner tests from the Godot suite into Rust unit tests" }),
+		/^Error: Refused duplicate ledger item 'native-owner-test-rehoming': overlaps open item\(s\) rehome-native-owner-tests \(100% alike\) \('Rehome the native owner tests out of the Godot suite into Rust unit tests'\)\. Update 'rehome-native-owner-tests' directly with ledger_queue\(item='rehome-native-owner-tests', \.\.\.\), pass supersedes=\['rehome-native-owner-tests'\] to fold and discard it, or pass allow_duplicate=true if genuinely distinct\.$/,
+	);
+	assert.equal(lines(ledger).length, 2, "a refused queue writes nothing");
+	// superseding the old item queues the new one and discards the old, in one call
+	assert.equal(
+		await d.call("ledger_queue", {
+			item: "native-owner-test-rehoming",
+			done: "Rehome native owner tests from the Godot suite into Rust unit tests",
+			supersedes: ["rehome-native-owner-tests"],
+		}),
+		[
+			"work#3 queued native-owner-test-rehoming ready",
+			"work#4 discarded rehome-native-owner-tests discarded superseded_by=native-owner-test-rehoming",
+		].join("\n"),
+	);
+	assert.equal(lines(ledger)[3].note, "superseded by native-owner-test-rehoming");
+	// a moderate overlap is written, with a note naming the similar item
+	assert.equal(
+		await d.call("ledger_queue", { item: "walker-gait-tests", done: "Walker gait tests cover the native owner reader paths and stairs" }),
+		"work#5 queued walker-gait-tests ready\n! similar open item(s): walker-gait (40% alike); if they are one piece of work, fold them with ledger_discard",
+	);
+	// a genuinely distinct item that happens to match is let through when asked
+	assert.match(
+		await d.call("ledger_queue", { item: "walker-gait-two", done: "Walker gait reads the native owner", allow_duplicate: true }),
+		/^work#6 queued walker-gait-two ready/,
+	);
+});
+
+test("ledger_queue reminds the orchestrator of a task that maps to no burndown row", async () => {
+	const { configPath, dir } = setup();
+	writeFileSync(join(dir, "work.rows.json"), JSON.stringify({ rows: [{ label: "owners:belt.rs", status: "OPEN" }] }));
+	const d = await session(configPath, "director");
+	assert.equal(await d.call("ledger_queue", { item: "retire-belt", done: "move belt state out", rows: ["owners:belt.rs"] }), "work#1 queued retire-belt ready rows=1");
+	assert.equal(
+		await d.call("ledger_queue", { item: "side-quest", done: "polish a log line" }),
+		"work#2 queued side-quest ready unmapped\n! Unmapped task: 'side-quest' names no burndown rows (rows=[]). Pass rows=[...] to map it (many-to-one) to the burndown list, link a burndown item's depends to it, or discard side quests with ledger_discard.",
+	);
+	// a prerequisite of mapped work is not a side quest
+	await d.call("ledger_queue", { item: "retire-belt", done: "move belt state out", rows: ["owners:belt.rs"], depends: ["enabler"], allow_duplicate: true });
+	assert.equal(await d.call("ledger_queue", { item: "enabler", done: "split the module first" }), "work#4 queued enabler ready");
+});
+
+test("ledger_rows makes a burndown list by hand, burns it down, and leaves Firestorm's own list alone", async () => {
+	const { configPath, dir } = setup();
+	const d = await session(configPath, "director");
+	await d.call("ledger_queue", { item: "audit-a", done: "audit the first file" });
+	assert.equal(
+		await d.call("ledger_rows", { op: "add", labels: ["audit:a.gd", "audit:b.gd", "audit:c.gd"], family: "audit" }),
+		"work rows_open=3/3 unmapped=1\naudit:a.gd open\naudit:b.gd open\naudit:c.gd open\n! unmapped: audit-a",
+	);
+	assert.deepEqual(JSON.parse(readFileSync(join(dir, "work.rows.json"), "utf8")).rows[0], { label: "audit:a.gd", status: "OPEN", family: "audit" });
+	await assert.rejects(d.call("ledger_rows", { op: "add", labels: ["audit:a.gd"] }), /already listed: audit:a.gd/);
+	await assert.rejects(d.call("ledger_rows", { op: "add", labels: ["has space"] }), /bad label/);
+	// items map onto it many to one
+	await d.call("ledger_queue", { item: "audit-a", done: "audit the first file", rows: ["audit:a.gd", "audit:b.gd"] });
+	assert.equal(await d.call("ledger_rows", { op: "close", labels: ["audit:c.gd"] }), "work rows_open=2/2\naudit:a.gd open items=audit-a:ready\naudit:b.gd open items=audit-a:ready");
+	assert.match(await d.call("ledger_rows", { op: "read", all: true }), /\naudit:c\.gd closed-before$/);
+	await assert.rejects(d.call("ledger_rows", { op: "close", labels: ["nope"] }), /not listed: nope/);
+	// replaced, the rows items named are strays, and said so
+	assert.match(
+		await d.call("ledger_rows", { op: "set", labels: ["rfc:1"] }),
+		/^work rows_open=1\/1 unmapped=1 strays=2\nrfc:1 open\n! #2 audit-a rows "audit:a\.gd" is not a row\n/,
+	);
+	writeFileSync(join(dir, "work.rows.json"), JSON.stringify({ source: "firestorm: tracked debt ledgers", rows: [{ label: "x:y", status: "OPEN" }] }));
+	await assert.rejects(d.call("ledger_rows", { op: "add", labels: ["mine"] }), /Firestorm writes this list from your tracked debt ledgers/);
 });
