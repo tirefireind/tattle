@@ -16,10 +16,12 @@ For a persona prompt, one line is enough:
 
 ## Install
 
-From a checkout of this repo, on the host that runs pi:
+On the host that runs pi, from the root of a tattle clone
+([github.com/tirefireind/tattle](https://github.com/tirefireind/tattle)), or from
+`projects/tattle` in the monorepo:
 
 ```bash
-pi install /path/to/source/projects/tattle/pi
+pi install ./pi
 ```
 
 That adds the local path to `~/.pi/agent/settings.json` `packages` (pi loads a local
@@ -177,7 +179,8 @@ tattle: pr1089 +2 cursor=133
 ## Development
 
 ```bash
-bazel test //projects/tattle/pi:test
+node --test pi/tests/*.test.ts       # from a tattle clone, with Node >= 24.2
+bazel test //projects/tattle/pi:test  # in the monorepo, with the pinned Node
 ```
 
 The sources are TypeScript that pi loads directly; tests run them under a pinned

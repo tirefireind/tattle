@@ -56,7 +56,7 @@ test("a ledger is a bare name through tattle.json, or a path", () => {
 	const byName = run(["items", "pr1"], env).out;
 	assert.equal(run(["items", ledger], env).out, byName);
 	assert.equal(run(["items"], env).out, byName, "default ledger from tattle.json");
-	assert.equal(run(["items", "pr1"], { ...env, vars: {} }).code, 2, "no tattle.json, no --dir");
+	assert.equal(run(["items", "pr1"], { ...env, vars: { HOME: "/nonexistent" } }).code, 2, "no tattle.json, no --dir");
 	assert.equal(run(["--dir", dir, "items", "pr1"], { ...env, vars: { HOME: "/nonexistent" } }).out, byName);
 	assert.equal(run(["items", "pr1"], { ...env, vars: { TATTLE_HOME: dir, HOME: "/nonexistent" } }).out, byName, "TATTLE_HOME is the dir");
 	const typo = run(["items", "../pr1.jsonl"], env);

@@ -11,7 +11,7 @@ Three parts, on either side of one boundary:
 |---|---|---|
 | [`pi/`](pi/README.md) | The pi package: one `ledger_*` tool per verb, broker wake, and the only implementation of the state machine (`src/ledger.ts`). TypeScript. | The agents |
 | [`ctl/`](ctl/README.md) | `tattlectl`: that state machine for people and scripts. `items`, `log`, `show` print what `ledger_read` gives an agent; `check` lints hand-written lines; `rows` prints the acceptance burn-down; `state`, `events`, `snapshot` print the JSON documents `state.v1` specifies. Read-only. | The owner, scripts, arson |
-| [`arson/`](arson/README.md) | The state viewer: a read-only web page per ledger showing what needs the owner, who holds what, and the acceptance burn-down. Python. | The human owner |
+| [`arson/`](arson/README.md) | The state viewer: a read-only web page per ledger showing what needs the owner, who holds what, and the acceptance burn-down. Python. Monorepo only: the exported repo leaves it out. | The human owner |
 | [`schema/`](schema) | The boundary: `event.v1` (a ledger line), `rows.v1` (a ledger's acceptance rows) and `state.v1` (what `tattlectl` prints). | All |
 
 arson never reads a ledger line or derives a state itself. It runs `tattlectl
@@ -174,6 +174,15 @@ Without a declaration, `closes` takes any single-token label and `rows` is refus
 
 ## Development
 
+In the monorepo:
+
 ```bash
 bazel test //projects/tattle/...
+```
+
+tattle is exported to [github.com/tirefireind/tattle](https://github.com/tirefireind/tattle)
+without arson. From a clone, with Node >= 24.2:
+
+```bash
+node --test pi/tests/*.test.ts ctl/tests/*.test.ts
 ```

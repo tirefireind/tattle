@@ -40,14 +40,17 @@ to lint a ledger against a declaration before installing it.
 
 ## Running it
 
-Node ≥ 24.2 runs it straight from a checkout:
+Node ≥ 24.2 runs it straight from a checkout. From the root of a tattle clone
+([github.com/tirefireind/tattle](https://github.com/tirefireind/tattle)), or from
+`projects/tattle` in the monorepo:
 
 ```bash
-alias tattlectl='node ~/Documents/hobby/programming/source/projects/tattle/ctl/tattlectl.ts'
+alias tattlectl="node $PWD/ctl/tattlectl.ts"
 tattlectl items pr1089 --status blocked
+node --test ctl/tests/*.test.ts
 ```
 
-or through Bazel, with the pinned Node:
+In the monorepo, Bazel runs it with the pinned Node:
 
 ```bash
 bazel run //projects/tattle/ctl:tattlectl -- log pr1089 -f
